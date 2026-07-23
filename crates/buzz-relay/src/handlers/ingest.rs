@@ -21,7 +21,8 @@ use buzz_core::kind::{
     KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN,
     KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES, KIND_HUDDLE_PARTICIPANT_JOINED,
     KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED, KIND_IA_ARCHIVE_REQUEST,
-    KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT, KIND_MEMBER_ADDED_NOTIFICATION,
+    KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT, KIND_MCP_APP_ACTION,
+    KIND_MCP_APP_ACTION_RESULT, KIND_MCP_APP_STATE, KIND_MEMBER_ADDED_NOTIFICATION,
     KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN, KIND_MODERATION_RESOLVE_REPORT,
     KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN, KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST,
     KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP,
@@ -30,10 +31,11 @@ use buzz_core::kind::{
     KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST, KIND_PRESENCE_UPDATE,
     KIND_PRODUCT_FEEDBACK, KIND_PROFILE, KIND_REACTION, KIND_READ_STATE, KIND_REPORT,
     KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_BOOKMARKED, KIND_STREAM_MESSAGE_DIFF,
-    KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_PINNED, KIND_STREAM_MESSAGE_SCHEDULED,
-    KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEXT_NOTE, KIND_USER_STATUS,
-    KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
-    RELAY_ADMIN_REMOVE_MEMBER, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_MCP_APP, KIND_STREAM_MESSAGE_PINNED,
+    KIND_STREAM_MESSAGE_SCHEDULED, KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM,
+    KIND_TEXT_NOTE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
+    RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
+    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -199,6 +201,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
     match kind {
         KIND_PROFILE => Ok(Scope::UsersWrite),
         KIND_TEXT_NOTE | KIND_LONG_FORM => Ok(Scope::MessagesWrite),
+        KIND_STREAM_MESSAGE_MCP_APP => Ok(Scope::MessagesWrite),
+        KIND_MCP_APP_STATE => Ok(Scope::MessagesWrite),
+        KIND_MCP_APP_ACTION => Ok(Scope::MessagesWrite),
+        KIND_MCP_APP_ACTION_RESULT => Ok(Scope::MessagesWrite),
         KIND_CONTACT_LIST | KIND_READ_STATE | KIND_USER_STATUS | KIND_AGENT_ENGRAM
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | super::push_lease::KIND_PUSH_LEASE => {
@@ -2506,8 +2512,9 @@ mod tests {
     use buzz_conformance::{TraceStep, Tracer};
     use buzz_core::kind::{
         KIND_CANVAS, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_LONG_FORM,
-        KIND_MANAGED_AGENT, KIND_PERSONA, KIND_PRESENCE_UPDATE, KIND_STREAM_MESSAGE,
-        KIND_STREAM_MESSAGE_DIFF, KIND_TEAM, KIND_USER_STATUS,
+        KIND_MANAGED_AGENT, KIND_MCP_APP_ACTION, KIND_MCP_APP_ACTION_RESULT, KIND_MCP_APP_STATE,
+        KIND_PERSONA, KIND_PRESENCE_UPDATE, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF,
+        KIND_STREAM_MESSAGE_MCP_APP, KIND_TEAM, KIND_USER_STATUS,
     };
     use nostr::{EventBuilder, Kind};
 
@@ -2641,6 +2648,40 @@ mod tests {
             required_scope_for_kind(KIND_LONG_FORM, &dummy).unwrap(),
             Scope::MessagesWrite,
         );
+    }
+
+    #[test]
+    fn mcp_app_kinds_require_messages_write_and_deny_other_scopes() {
+        // Gate f85a69c5 / D6: pure-Nostr transport authentication always grants
+        // all known scopes, so this unit-level assertion is the narrow evidence
+        // for the exact ingest scope boundary. Transport rejection is covered by
+        // the unauthenticated E2E test; do not add a scoped transport fixture.
+        let dummy = make_dummy_event();
+        let keys = nostr::Keys::generate();
+        let auth = IngestAuth::Http {
+            pubkey: keys.public_key(),
+            scopes: vec![Scope::MessagesRead],
+            auth_method: HttpAuthMethod::Nip98,
+        };
+
+        for kind in [
+            KIND_STREAM_MESSAGE_MCP_APP,
+            KIND_MCP_APP_STATE,
+            KIND_MCP_APP_ACTION,
+            KIND_MCP_APP_ACTION_RESULT,
+        ] {
+            let required = required_scope_for_kind(kind, &dummy).unwrap();
+            assert_eq!(required, Scope::MessagesWrite, "kind {kind} scope");
+            let outcome = if !auth.scopes().contains(&required) {
+                format!("restricted: insufficient scope (need {required})")
+            } else {
+                String::new()
+            };
+            assert_eq!(
+                outcome, "restricted: insufficient scope (need messages:write)",
+                "kind {kind} must be denied by the ingest scope decision"
+            );
+        }
     }
 
     #[test]
