@@ -19,6 +19,28 @@ export type McpAppFrameProps = {
   relayUrl: string;
 };
 
+type AppRendererComponentProps = {
+  html: string;
+  hostCapabilities: Record<string, never>;
+  hostContext: { theme: "dark" | "light" };
+  onError: (error: Error) => void;
+  onOpenLink: (params: { url: string }) => Promise<Record<string, never>>;
+  sandbox: {
+    csp: { connectDomains: string[] };
+    url: URL;
+  };
+  toolInput?: Record<string, unknown>;
+  toolName: string;
+  toolResult?: unknown;
+};
+
+type AppRendererComponent = React.ComponentType<AppRendererComponentProps>;
+
+export type McpAppFrameRendererProps = McpAppFrameProps & {
+  isDark: boolean;
+  renderer: AppRendererComponent;
+};
+
 type RendererBoundaryProps = {
   children: React.ReactNode;
   onError: () => void;
@@ -81,32 +103,37 @@ function recordPayload(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function McpAppRenderer({
+export function McpAppFrameRenderer({
   anchor,
   html,
+  isDark,
   relayUrl,
-}: McpAppFrameProps) {
-  const { isDark } = useTheme();
-  const [rendererFailed, setRendererFailed] = React.useState(false);
+  renderer: Renderer,
+}: McpAppFrameRendererProps) {
+  const [failedAnchorId, setFailedAnchorId] = React.useState<string | null>(
+    null,
+  );
   const sandbox = React.useMemo(() => relaySandbox(relayUrl), [relayUrl]);
+  const rendererFailed = failedAnchorId === anchor.id;
 
   if (!sandbox || rendererFailed) return <McpAppFrameFallback />;
 
   return (
-    <RendererBoundary onError={() => setRendererFailed(true)}>
+    <RendererBoundary
+      key={anchor.id}
+      onError={() => setFailedAnchorId(anchor.id)}
+    >
       <React.Suspense fallback={<McpAppFrameFallback />}>
-        <AppRenderer
+        <Renderer
           html={html}
           hostCapabilities={{}}
           hostContext={{ theme: isDark ? "dark" : "light" }}
           onError={(error) => {
             console.error("[McpAppFrame] MCP App renderer failed", error);
-            setRendererFailed(true);
+            setFailedAnchorId(anchor.id);
           }}
-          onOpenLink={async (params) => {
-            console.info("[McpAppFrame] Ignored MCP App link request", {
-              url: params.url,
-            });
+          onOpenLink={async (_params) => {
+            console.info("[McpAppFrame] Ignored MCP App link request");
             return {};
           }}
           sandbox={sandbox}
@@ -128,5 +155,13 @@ function McpAppRenderer({
  * relay bridge or action handlers.
  */
 export function McpAppFrame(props: McpAppFrameProps) {
-  return <McpAppRenderer {...props} />;
+  const { isDark } = useTheme();
+
+  return (
+    <McpAppFrameRenderer
+      {...props}
+      isDark={isDark}
+      renderer={AppRenderer as unknown as AppRendererComponent}
+    />
+  );
 }
