@@ -77,10 +77,7 @@ test("fetchMcpAppBlob returns only SHA-256 verified bytes", async () => {
       await fetchMcpAppBlob({ url: MEDIA_URL, expectedSha256: sha256(bytes) }),
       bytes,
     );
-    assert.equal(
-      requestedUrl,
-      "http://127.0.0.1:54321/media/widget.html",
-    );
+    assert.equal(requestedUrl, "http://127.0.0.1:54321/media/widget.html");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -255,16 +252,19 @@ test("fetchMcpAppBlob aborts a body that exceeds a misleading Content-Length", a
   ];
   let reads = 0;
   let cancelled = false;
-  const stream = new ReadableStream({
-    pull(controller) {
-      reads += 1;
-      controller.enqueue(chunks[reads - 1]);
-      if (reads === chunks.length) controller.close();
+  const stream = new ReadableStream(
+    {
+      pull(controller) {
+        reads += 1;
+        controller.enqueue(chunks[reads - 1]);
+        if (reads === chunks.length) controller.close();
+      },
+      cancel() {
+        cancelled = true;
+      },
     },
-    cancel() {
-      cancelled = true;
-    },
-  }, { highWaterMark: 0 });
+    { highWaterMark: 0 },
+  );
   const response = new Response(stream, {
     headers: { "content-length": "512" },
   });
