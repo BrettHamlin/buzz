@@ -230,7 +230,33 @@ buzz messages edit --event "$EVENT_ID" --content "Edited by CLI test" | jq .
 buzz messages delete --event "$REPLY_ID" | jq .
 ```
 
-### 6.4 Diff Messages
+### 6.4 MCP App Widgets
+
+**Blocked until PAR-220 lands.** The local relay must first accept and retain
+kind-40009 app-anchor events. Do not treat this runbook as live verification
+until that dependency is available.
+
+Once PAR-220 is available, upload a small widget and verify the create response
+includes the generated instance UUID. This uses the `CHANNEL_ID` from §6.1.
+
+```bash
+printf '%s' '<!doctype html><main>Hello from Buzz app</main>' > /tmp/buzz-app-widget.html
+APP_POST=$(buzz app post \
+  --channel "$CHANNEL_ID" \
+  --tool "example.tool" \
+  --html /tmp/buzz-app-widget.html \
+  --input '{"name":"Buzz"}' \
+  --result '{"ok":true}' \
+  --fallback "Open this app in a supported Buzz client.")
+echo "$APP_POST" | jq .
+# Expected: {"event_id":"...","accepted":true,"message":"...","instance":"<uuid>"}
+```
+
+For the offload path, pass a valid JSON result larger than 65,536 bytes and
+confirm the stored 40009 has an additional `blob` tag ending in `"result"`;
+the `app` tag must omit `toolResult`.
+
+### 6.5 Diff Messages
 
 ```bash
 # messages send-diff from stdin
@@ -266,7 +292,7 @@ echo "diff content" | buzz messages send-diff \
   --pr 42 | jq .
 ```
 
-### 6.5 Reactions
+### 6.6 Reactions
 
 ```bash
 # Send a message to react to
@@ -284,7 +310,7 @@ buzz reactions get --event "$REACT_ID" | jq .
 buzz reactions remove --event "$REACT_ID" --emoji "👍" | jq .
 ```
 
-### 6.6 DMs
+### 6.7 DMs
 
 ```bash
 # dms list
@@ -307,7 +333,7 @@ buzz dms add-member --channel "$DM_ID" \
   --pubkey "0000000000000000000000000000000000000000000000000000000000000002" | jq .
 ```
 
-### 6.7 Users & Presence
+### 6.8 Users & Presence
 
 ```bash
 # users get — own profile (0 pubkeys)
@@ -333,7 +359,7 @@ buzz users set-presence --status offline | jq .
 # Note: set-presence may fail — kind:20001 is ephemeral and rejected by the HTTP bridge
 ```
 
-### 6.8 Channel Members (add/remove require admin:channels)
+### 6.9 Channel Members (add/remove require admin:channels)
 
 ```bash
 # channels add-member
@@ -350,7 +376,7 @@ buzz channels remove-member --channel "$CHANNEL_ID" \
   --pubkey "0000000000000000000000000000000000000000000000000000000000000001" | jq .
 ```
 
-### 6.9 Workflows
+### 6.10 Workflows
 
 ```bash
 # workflows create
@@ -406,7 +432,7 @@ buzz workflows approve --token "00000000-0000-0000-0000-000000000000" 2>&1 || tr
 buzz workflows delete --workflow "$WF_ID" | jq .
 ```
 
-### 6.10 Feed
+### 6.11 Feed
 
 ```bash
 buzz feed get | jq .
@@ -414,7 +440,7 @@ buzz feed get --limit 5 | jq .
 # Expected: [{id,pubkey,kind,content,created_at,tags}] — sig-stripped, sorted newest-first
 ```
 
-### 6.11 Forum & Voting
+### 6.12 Forum & Voting
 
 ```bash
 # Send a forum post (kind 45001) to the forum channel
@@ -430,7 +456,7 @@ buzz messages vote --event "$FORUM_EVENT_ID" --direction up | jq .
 buzz messages vote --event "$FORUM_EVENT_ID" --direction down | jq .
 ```
 
-### 6.12 Notes (NIP-23 long-form, kind:30023)
+### 6.13 Notes (NIP-23 long-form, kind:30023)
 
 Editable team-knowledge notes keyed by `(kind:30023, you, d=slug)`. `set` is an
 idempotent upsert; `rm` is a NIP-09 a-tag deletion. Output is plain text (refs),

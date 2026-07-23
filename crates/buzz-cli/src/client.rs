@@ -1131,11 +1131,21 @@ impl BuzzClient {
             )));
         }
 
-        // 4. SHA-256
-        let sha256 = hex::encode(Sha256::digest(&bytes));
+        self.upload_bytes_with_mime(bytes, &mime).await
+    }
 
-        // 5. PUT request to the BUD-02 /upload endpoint with a generous timeout.
-        // Auth is signed per attempt — matches the per-attempt signing pattern in download_media.
+    /// Upload exact bytes to the relay Blossom endpoint with the supplied MIME type.
+    ///
+    /// This uses the same signed BUD-02 PUT path and retry behavior as
+    /// [`Self::upload_file`], but deliberately does not infer or restrict the MIME
+    /// type. Callers that accept arbitrary app resources must validate their own
+    /// inputs before calling it.
+    pub async fn upload_bytes_with_mime(
+        &self,
+        bytes: Vec<u8>,
+        mime: &str,
+    ) -> Result<BlobDescriptor, CliError> {
+        let sha256 = hex::encode(Sha256::digest(&bytes));
         let upload_timeout = if mime.starts_with("video/") {
             Duration::from_secs(600)
         } else {
@@ -1143,6 +1153,7 @@ impl BuzzClient {
         };
         let url = format!("{}/upload", self.relay_url);
         let upload_body = bytes::Bytes::from(bytes);
+        let mime = mime.to_string();
 
         // The full upload operation — network send AND response body read — lives inside
         // with_retry_body so that a dropped body after 200 headers is retried with the

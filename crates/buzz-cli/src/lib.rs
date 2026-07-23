@@ -161,6 +161,9 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Post an MCP app widget to a channel
+    #[command(subcommand)]
+    App(AppCmd),
     /// Draft owner-reviewed agent creation and updates
     #[command(subcommand)]
     Agents(AgentsCmd),
@@ -224,6 +227,35 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+}
+
+/// MCP app widget commands.
+#[derive(Subcommand)]
+pub enum AppCmd {
+    /// Upload a widget and publish its app anchor event
+    Post {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Optional thread parent event ID (64-character hex)
+        #[arg(long)]
+        thread: Option<String>,
+        /// MCP tool name represented by this widget
+        #[arg(long)]
+        tool: String,
+        /// Widget HTML file path, or '-' to read exact bytes from stdin
+        #[arg(long)]
+        html: String,
+        /// Optional JSON tool input
+        #[arg(long)]
+        input: Option<String>,
+        /// Optional JSON tool result
+        #[arg(long)]
+        result: Option<String>,
+        /// Plaintext fallback for unsupported clients, notifications, and search
+        #[arg(long)]
+        fallback: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1753,6 +1785,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     let client = BuzzClient::new(relay_url, keys, auth_tag, auth_tag_json)?;
 
     match cli.command {
+        Cmd::App(sub) => commands::app::dispatch(sub, &client).await,
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
@@ -1792,6 +1825,7 @@ mod tests {
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
+            "app",
             "canvas",
             "channels",
             "dms",
@@ -1853,6 +1887,7 @@ mod tests {
         }
 
         let cmd = Cli::command();
+        assert_eq!(names(&cmd, "app"), vec!["post"]);
         assert_eq!(
             names(&cmd, "agents"),
             vec![
@@ -1980,6 +2015,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
+            ("app", 1),
             ("agents", 5),
             ("canvas", 2),
             ("channels", 16),

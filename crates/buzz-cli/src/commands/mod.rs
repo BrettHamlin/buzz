@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod app;
 pub mod channel_templates;
 pub mod channels;
 pub mod dms;
