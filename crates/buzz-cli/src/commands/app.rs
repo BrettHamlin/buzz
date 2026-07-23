@@ -1,7 +1,10 @@
 use std::io::Read;
 
-use buzz_core::kind::KIND_STREAM_MESSAGE_MCP_APP;
-use nostr::{EventBuilder, Kind, Tag};
+use buzz_core::kind::{
+    KIND_MCP_APP_ACTION, KIND_MCP_APP_ACTION_RESULT, KIND_MCP_APP_STATE,
+    KIND_STREAM_MESSAGE_MCP_APP,
+};
+use nostr::{Event, EventBuilder, Kind, Tag};
 use uuid::Uuid;
 
 use crate::client::{print_create_response, BlobDescriptor, BuzzClient};
@@ -24,6 +27,13 @@ struct PostPlan {
     tool_input: Option<serde_json::Value>,
     inline_result: Option<serde_json::Value>,
     result_upload: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct ActionAddressing {
+    channel: String,
+    requester: String,
+    instance: String,
 }
 
 fn parse_json_flag(flag: &str, value: &str) -> Result<serde_json::Value, CliError> {
@@ -88,6 +98,11 @@ fn tag(parts: &[&str]) -> Result<Tag, CliError> {
         .map_err(|error| CliError::Other(format!("tag error: {error}")))
 }
 
+fn serialize_json(value: &serde_json::Value) -> Result<String, CliError> {
+    serde_json::to_string(value)
+        .map_err(|error| CliError::Other(format!("JSON serialization failed: {error}")))
+}
+
 fn build_post_event(
     plan: &PostPlan,
     instance: Uuid,
@@ -137,6 +152,105 @@ fn build_post_event(
     .tags(tags))
 }
 
+/// Build the parameterized-replaceable live state event for an app instance.
+fn build_update_event(
+    instance: Uuid,
+    result: &serde_json::Value,
+) -> Result<EventBuilder, CliError> {
+    let instance = instance.to_string();
+    Ok(EventBuilder::new(
+        Kind::Custom(KIND_MCP_APP_STATE as u16),
+        &serialize_json(result)?,
+    )
+    .tags([tag(&["d", &instance])?]))
+}
+
+fn exactly_one_action_tag(event: &Event, name: &str) -> Result<String, CliError> {
+    let values: Vec<&str> = event
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let parts = tag.as_slice();
+            (parts.first().map(String::as_str) == Some(name))
+                .then(|| parts.get(1).map(String::as_str))
+                .flatten()
+        })
+        .filter(|value| !value.is_empty())
+        .collect();
+
+    match values.as_slice() {
+        [value] => Ok((*value).to_owned()),
+        [] => Err(CliError::NotFound(format!(
+            "referenced MCP app action is missing its required {name:?} tag"
+        ))),
+        _ => Err(CliError::NotFound(format!(
+            "referenced MCP app action has ambiguous {name:?} tags"
+        ))),
+    }
+}
+
+fn action_addressing(event: &Event) -> Result<ActionAddressing, CliError> {
+    if event.kind != Kind::Custom(KIND_MCP_APP_ACTION as u16) {
+        return Err(CliError::NotFound(format!(
+            "referenced event is not an MCP app action (expected kind {KIND_MCP_APP_ACTION})"
+        )));
+    }
+
+    let channel = exactly_one_action_tag(event, "h")?;
+    parse_uuid(&channel).map_err(|_| {
+        CliError::NotFound("referenced MCP app action has an invalid channel tag".into())
+    })?;
+    let requester = exactly_one_action_tag(event, "p")?;
+    validate_hex64(&requester).map_err(|_| {
+        CliError::NotFound("referenced MCP app action has an invalid requester tag".into())
+    })?;
+    let instance = exactly_one_action_tag(event, "instance")?;
+    parse_uuid(&instance).map_err(|_| {
+        CliError::NotFound("referenced MCP app action has an invalid instance tag".into())
+    })?;
+    let anchor = exactly_one_action_tag(event, "e")?;
+    validate_hex64(&anchor).map_err(|_| {
+        CliError::NotFound("referenced MCP app action has an invalid anchor tag".into())
+    })?;
+
+    Ok(ActionAddressing {
+        channel,
+        requester,
+        instance,
+    })
+}
+
+/// Build a result event using only addressing derived from the referenced action.
+fn build_result_event(
+    action_id: &str,
+    action: &Event,
+    result: &serde_json::Value,
+) -> Result<EventBuilder, CliError> {
+    let addressing = action_addressing(action)?;
+    Ok(EventBuilder::new(
+        Kind::Custom(KIND_MCP_APP_ACTION_RESULT as u16),
+        &serialize_json(result)?,
+    )
+    .tags([
+        tag(&["h", &addressing.channel])?,
+        tag(&["e", action_id])?,
+        tag(&["p", &addressing.requester])?,
+        tag(&["instance", &addressing.instance])?,
+    ]))
+}
+
+fn parse_referenced_action(raw: &str, action_id: &str) -> Result<Event, CliError> {
+    let events: Vec<Event> = serde_json::from_str(raw).map_err(|error| {
+        CliError::Other(format!("failed to parse action query response: {error}"))
+    })?;
+    let action = events
+        .into_iter()
+        .find(|event| event.id.to_hex() == action_id)
+        .ok_or_else(|| CliError::NotFound(format!("MCP app action {action_id} was not found")))?;
+    action_addressing(&action)?;
+    Ok(action)
+}
+
 /// Dispatch MCP app commands.
 pub async fn dispatch(cmd: crate::AppCmd, client: &BuzzClient) -> Result<(), CliError> {
     match cmd {
@@ -173,6 +287,30 @@ pub async fn dispatch(cmd: crate::AppCmd, client: &BuzzClient) -> Result<(), Cli
             let event = client.sign_event(builder)?;
             let response = client.submit_event(event).await?;
             print_create_response(&response, "instance", &instance.to_string());
+            Ok(())
+        }
+        crate::AppCmd::Update { instance, result } => {
+            let instance = parse_uuid(&instance)?;
+            let result = parse_json_flag("--result", &result)?;
+            let event = client.sign_event(build_update_event(instance, &result)?)?;
+            let response = client.submit_event(event).await?;
+            println!("{}", crate::client::normalize_write_response(&response));
+            Ok(())
+        }
+        crate::AppCmd::Result { action, result } => {
+            validate_hex64(&action)?;
+            let result = parse_json_flag("--result", &result)?;
+            let filter = serde_json::json!({
+                "kinds": [KIND_MCP_APP_ACTION],
+                "ids": [&action],
+                "limit": 1,
+            });
+            let raw_action = client.query(&filter).await?;
+            let referenced_action = parse_referenced_action(&raw_action, &action)?;
+            let event =
+                client.sign_event(build_result_event(&action, &referenced_action, &result)?)?;
+            let response = client.submit_event(event).await?;
+            println!("{}", crate::client::normalize_write_response(&response));
             Ok(())
         }
     }
@@ -361,6 +499,118 @@ mod tests {
         assert_eq!(
             read_html_bytes("-", &mut stdin).expect("stdin bytes"),
             expected
+        );
+    }
+
+    #[test]
+    fn update_builds_parameterized_replaceable_state_with_exact_payload() {
+        let event = build_update_event(Uuid::nil(), &serde_json::json!({"ok": true}))
+            .expect("state event builder")
+            .sign_with_keys(&Keys::generate())
+            .expect("event signing");
+
+        assert_eq!(event.kind, Kind::Custom(KIND_MCP_APP_STATE as u16));
+        assert_eq!(event.content, r#"{"ok":true}"#);
+        assert_eq!(
+            tag_values(&event),
+            vec![vec!["d".into(), Uuid::nil().to_string()]]
+        );
+    }
+
+    fn action_event(tags: Vec<Tag>) -> Event {
+        EventBuilder::new(
+            Kind::Custom(KIND_MCP_APP_ACTION as u16),
+            r#"{"method":"tools/call"}"#,
+        )
+        .tags(tags)
+        .sign_with_keys(&Keys::generate())
+        .expect("event signing")
+    }
+
+    fn valid_action_tags() -> Vec<Tag> {
+        let channel = "550e8400-e29b-41d4-a716-446655440000";
+        let anchor = "a".repeat(64);
+        let agent = "b".repeat(64);
+        vec![
+            tag(&["h", channel]).expect("channel tag"),
+            tag(&["e", &anchor]).expect("anchor tag"),
+            tag(&["p", &agent]).expect("agent tag"),
+            tag(&["instance", &Uuid::nil().to_string()]).expect("instance tag"),
+            tag(&["unrelated", "must-not-copy"]).expect("unrelated tag"),
+        ]
+    }
+
+    #[test]
+    fn result_derives_exact_addressing_from_referenced_action() {
+        let action = action_event(valid_action_tags());
+        let result = build_result_event(
+            &action.id.to_hex(),
+            &action,
+            &serde_json::json!({"ok": true}),
+        )
+        .expect("result event builder")
+        .sign_with_keys(&Keys::generate())
+        .expect("event signing");
+
+        assert_eq!(result.kind, Kind::Custom(KIND_MCP_APP_ACTION_RESULT as u16));
+        assert_eq!(result.content, r#"{"ok":true}"#);
+        assert_eq!(
+            tag_values(&result),
+            vec![
+                vec!["h".into(), "550e8400-e29b-41d4-a716-446655440000".into()],
+                vec!["e".into(), action.id.to_hex()],
+                vec!["p".into(), "b".repeat(64)],
+                vec!["instance".into(), Uuid::nil().to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_or_missing_actions_are_clean_not_found_errors() {
+        let bad_kind = EventBuilder::new(Kind::Custom(1), "")
+            .sign_with_keys(&Keys::generate())
+            .expect("event signing");
+        let missing_h = action_event(
+            valid_action_tags()
+                .into_iter()
+                .filter(|tag| tag.as_slice().first().map(String::as_str) != Some("h"))
+                .collect(),
+        );
+        let mut duplicate_p_tags = valid_action_tags();
+        duplicate_p_tags.push(tag(&["p", &"c".repeat(64)]).expect("duplicate p tag"));
+        let duplicate_p = action_event(duplicate_p_tags);
+
+        for event in [bad_kind, missing_h, duplicate_p] {
+            let error = action_addressing(&event).expect_err("malformed action must fail");
+            assert!(matches!(error, CliError::NotFound(_)));
+            assert_eq!(crate::error::exit_code(&error), 1);
+        }
+
+        let missing =
+            parse_referenced_action("[]", &"d".repeat(64)).expect_err("missing action must fail");
+        assert!(matches!(missing, CliError::NotFound(_)));
+        assert_eq!(crate::error::exit_code(&missing), 1);
+    }
+
+    #[test]
+    fn update_and_result_validation_errors_use_usage_exit_code() {
+        for error in [
+            parse_uuid("not-a-uuid").expect_err("invalid instance"),
+            validate_hex64("not-an-event-id").expect_err("invalid action id"),
+            parse_json_flag("--result", "not-json").expect_err("invalid result"),
+        ] {
+            assert!(matches!(error, CliError::Usage(_)));
+            assert_eq!(crate::error::exit_code(&error), 1);
+        }
+    }
+
+    #[test]
+    fn update_and_result_responses_keep_the_standard_write_shape() {
+        assert_eq!(
+            crate::client::normalize_write_response(
+                r#"{"event_id":"abc","accepted":true,"message":"stored","other":"ignored"}"#,
+            ),
+            r#"{"accepted":true,"event_id":"abc","message":"stored"}"#,
         );
     }
 }

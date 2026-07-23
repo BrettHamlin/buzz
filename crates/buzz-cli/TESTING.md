@@ -266,6 +266,26 @@ For the offload path, pass a valid JSON result larger than 65,536 bytes and
 confirm the stored 40009 has an additional `blob` tag ending in `"result"`;
 the `app` tag must omit `toolResult`.
 
+To publish a live state replacement for an existing app instance, use the
+`instance` value returned by `app post`. Repeating this command replaces the
+same `(author, kind:30178, d=instance)` state coordinate; querying that
+coordinate should return only the newest state.
+
+```bash
+buzz app update --instance "$APP_INSTANCE" --result '{"ok":true}' | jq .
+# Expected: {"event_id":"...","accepted":true,"message":"..."}
+```
+
+To answer a widget action, pass the action event ID. The CLI fetches its
+kind-43100 action first and derives its channel, requester, and instance
+addressing before publishing the kind-43101 result. A nonexistent or malformed
+action exits 1 with a structured JSON error on stderr.
+
+```bash
+buzz app result --action "$ACTION_EVENT_ID" --result '{"temperature":72}' | jq .
+# Expected: {"event_id":"...","accepted":true,"message":"..."}
+```
+
 ### 6.5 Diff Messages
 
 ```bash
