@@ -1079,6 +1079,15 @@ pub(crate) fn format_event_block(
     be: &BatchEvent,
     profile_lookup: Option<&PromptProfileLookup>,
 ) -> String {
+    if crate::app_actions::is_app_action(&be.event) {
+        // The event was validated before it entered EventQueue. Re-parse here
+        // so the same fixed instruction is used by normal dispatch and native
+        // ACP steer without adding another queue state variant.
+        if let Ok(action) = crate::app_actions::parse_verified(&be.event) {
+            return crate::app_actions::format_prompt(&be.event, &action);
+        }
+    }
+
     let hex = be.event.pubkey.to_hex();
     let npub = be.event.pubkey.to_bech32().unwrap_or_else(|_| hex.clone());
 
@@ -1713,6 +1722,40 @@ mod tests {
         // Queue should be empty now.
         assert_eq!(pending_count(&q), 0);
         assert_eq!(q.queues.len(), 0);
+    }
+
+    #[test]
+    fn mcp_app_action_queues_one_fixed_prompt() {
+        let agent = "ab".repeat(32);
+        let instance = Uuid::new_v4().to_string();
+        let action = nostr::EventBuilder::new(
+            nostr::Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            r#"{"method":"tools/call","params":{"name":"weather","arguments":{"city":"New York"}}}"#,
+        )
+        .tags([
+            nostr::Tag::parse(["p", agent.as_str()]).unwrap(),
+            nostr::Tag::parse(["instance", instance.as_str()]).unwrap(),
+        ])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+        let action_id = action.id.to_hex();
+        let channel_id = Uuid::new_v4();
+        let mut queue = EventQueue::new(DedupMode::Queue);
+
+        assert!(queue.push(QueuedEvent {
+            channel_id,
+            event: action,
+            received_at: Instant::now(),
+            prompt_tag: "mcp-app-action".into(),
+        }));
+        let batch = queue.flush_next().expect("one queued action");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(
+            format_event_block(channel_id, None, &batch.events[0], None),
+            format!(
+                "MCP App action on instance `{instance}`: call `weather` with `{{\"city\":\"New York\"}}`, then publish the result with `buzz app result --action {action_id} --result <json>`."
+            )
+        );
     }
 
     #[test]
