@@ -40,6 +40,14 @@
       "platforms": [
         "desktop"
       ]
+    },
+    {
+      "id": "mcpApps",
+      "name": "MCP Apps",
+      "description": "Render interactive agent apps (MCP Apps widgets) inside messages",
+      "platforms": [
+        "desktop"
+      ]
     }
   ]
 }

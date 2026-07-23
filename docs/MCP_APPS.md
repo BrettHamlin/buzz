@@ -1,0 +1,327 @@
+# MCP Apps in Buzz — Design Spec
+
+Status: **draft / fork feature** — gated behind the `mcpApps` preview flag.
+
+Interactive agent-delivered UI ("MCP Apps", the Anthropic/OpenAI-backed
+[MCP Apps extension](https://github.com/modelcontextprotocol/ext-apps))
+rendered inside Buzz messages. An agent posts a widget into a channel; the
+desktop renders it in a sandboxed iframe; interactions round-trip back to the
+agent over ordinary relay events.
+
+---
+
+## 1. The problem shape
+
+Every existing MCP Apps host (ChatGPT, Claude, VS Code) co-locates three
+things in one process: the LLM loop, the MCP client connected to the tool's
+server, and the UI renderer. Buzz splits them:
+
+```
+┌────────────────────────┐        ┌─────────────────────────────────┐
+│  Agent machine         │        │  Desktop app (Tauri)            │
+│  buzz-acp harness      │        │                                 │
+│  └─ agent (Claude/…)   │ relay  │  MessageRow                     │
+│     └─ MCP servers ────┼───────►│  └─ <McpAppMessage>             │
+│        (workboard,     │ events │     └─ AppRenderer (@mcp-ui)    │
+│         vault, …)      │◄───────┼        └─ sandboxed iframe      │
+└────────────────────────┘        └─────────────────────────────────┘
+```
+
+The renderer has **no MCP client**. Everything the widget needs arrives as
+signed relay events; everything the widget does goes back as signed relay
+events. This is a supported usage mode of `@mcp-ui/client`'s `AppRenderer`
+(the `client` prop is optional; all MCP requests can be served by custom
+handlers — see §5).
+
+Round-trips are slow by design: widget actions ride agent turns (§7), so
+seconds to tens of seconds. Pending states and timeouts are part of the
+design, not polish.
+
+## 2. Reused components
+
+| Piece | Source | License | Role |
+|---|---|---|---|
+| `@mcp-ui/client` (^7.x) | idosal/mcp-ui | Apache-2.0 | Host renderer: `AppRenderer` + sandbox + postMessage bridge |
+| `@modelcontextprotocol/ext-apps` | official | MIT | Spec types + `AppBridge` (transitive dep of the above) |
+| Config-nudge card pattern | `desktop/src/shared/lib/configNudge.ts` | — | Precedent: signer-authenticated interactive cards in messages |
+| Blossom media | `buzz-media` | — | Content-addressed storage for widget HTML blobs |
+
+[Skybridge](https://github.com/alpic-ai/skybridge) (MIT) is the *authoring*
+framework — used later to build our own widgets (workboard cards, platform
+status panels). It plays no role in the renderer. Because both sides
+implement the official spec, any Skybridge-built app renders in Buzz
+unmodified.
+
+## 3. Event kinds
+
+Four new kinds in `crates/buzz-core/src/kind.rs`. Numbers verified unused.
+
+### 3.1 `KIND_STREAM_MESSAGE_MCP_APP = 40009` — widget anchor (agent-authored)
+
+The timeline message that carries a widget. Follows the
+`KIND_STREAM_MESSAGE_DIFF` (40008) precedent: a stream-message kind the
+desktop renders specially.
+
+- **content**: plaintext fallback (shown by non-supporting clients /
+  notifications / search index).
+- **tags**:
+  - `["h", <channel-uuid>]` — channel scope (required)
+  - `["e", <parent-id>]` — thread parent (optional)
+  - `["instance", <uuid>]` — app instance id; joins anchor ↔ state ↔ actions
+  - `["tool", <tool-name>]`
+  - `["blob", <blossom-url>, <sha256>, <mime>]` — the widget HTML resource
+  - `["app", <json>]` — payload: `{ toolInput?, toolResult?, resourceUri?,
+    csp? }`. Oversized `toolResult`s go to Blossom and are referenced by an
+    additional `blob` tag with role `result`.
+
+### 3.2 `KIND_MCP_APP_STATE = 30178` — live state (agent-authored, phase 3)
+
+Parameterized replaceable (30000–39999 range), `d` = instance uuid. Sits next
+to the other agent-cluster kinds (30174 engram, 30175 persona, 30176 team,
+30177 managed agent). Latest event is the widget's current data; relay
+fan-out of the replacement *is* the live-update mechanism. Content: JSON
+`{ toolResult?, notifications? }` or a `blob` tag for large payloads.
+
+### 3.3 `KIND_MCP_APP_ACTION = 43100` — UI interaction (user-authored)
+
+Sits in the agent-job range (43000–43999) beside the job protocol. Published
+by the desktop when the widget calls a host method.
+
+- **content**: JSON `{ method: "tools/call" | "resources/read" | …,
+  params: {…} }` — mirrors the JSON-RPC request from the guest UI.
+- **tags**: `["h", ch]`, `["e", <anchor-id>]`, `["p", <agent-pubkey>]`,
+  `["instance", <uuid>]`.
+
+### 3.4 `KIND_MCP_APP_ACTION_RESULT = 43101` — action result (agent-authored)
+
+- **content**: JSON `CallToolResult` (or `blob` tag when large).
+- **tags**: `["h", ch]`, `["e", <action-id>]`, `["p", <requester-pubkey>]`,
+  `["instance", <uuid>]`.
+
+**Visibility:** all four kinds are ordinary channel-scoped events — shared,
+searchable, on the record, consistent with Buzz's philosophy. Per-viewer
+private widget state is explicitly out of scope for v1 (see §9).
+
+## 4. Relay changes (`buzz-relay`)
+
+1. Register the four constants + `ALL_KINDS` entries (`kind.rs`).
+2. `required_scope_for_kind()` in `handlers/ingest.rs`: all four →
+   `Scope::MessagesWrite`.
+3. **Sandbox proxy route**: the spec's double-iframe pattern needs a proxy
+   page on a *different origin* from the host app. The relay already serves
+   static content (`ServeDir`, the web client, media) — add
+   `GET /app-sandbox/` serving a static `sandbox_proxy.html` that reads the
+   `?csp=<json>` query param and echoes it as a real
+   `Content-Security-Policy` response header (the tamper-proof path
+   recommended by ext-apps). Because the relay origin ≠ the Tauri app
+   origin, `allow-same-origin` inside the sandbox stays isolated from the
+   app.
+4. No side-effects handler needed for v1 (no counters, no notifications
+   beyond normal mention behavior).
+
+## 5. Desktop renderer (`desktop/src/features/mcp-apps/`)
+
+New feature folder; features don't import from each other, so zero collision
+surface. Component tree:
+
+```
+features/mcp-apps/
+  ui/
+    McpAppMessage.tsx    # target of the MessageRow case arm; auth + layout
+    McpAppFrame.tsx      # wraps @mcp-ui/client AppRenderer; the ONLY file
+                         # that imports the library (swappable seam)
+    McpAppPending.tsx    # skeleton/pending/timeout states
+  lib/
+    appEvents.ts         # parse/validate 40009/30178/43101 events (zod)
+    relayBridge.ts       # publish ACTION, await RESULT, subscribe to STATE
+    blobFetch.ts         # fetch widget HTML via media proxy, verify sha256
+  index.ts
+```
+
+`McpAppFrame` renders `AppRenderer` **without a `client`**, using the
+documented custom-handler mode:
+
+| AppRenderer prop | Buzz implementation |
+|---|---|
+| `html` | Blossom blob (sha256-verified) — skips all resource fetching |
+| `toolInput` / `toolResult` | from the anchor's `app` tag payload |
+| `sandbox.url` | `<relay-origin>/app-sandbox/sandbox_proxy.html` |
+| `sandbox.csp` | from payload `csp`, else default-deny (§6) |
+| `onCallTool` | `relayBridge`: publish 43100 → await 43101 → return result |
+| `onReadResource` | resolve from Blossom / round-trip like a tool call |
+| `onOpenLink` | Tauri shell-open behind a user confirmation dialog |
+| `hostContext` | Buzz theme (light/dark) + locale |
+| ref (`AppRendererHandle`) | notified on 30178 replacement (live updates) |
+
+Integration points outside the folder (kept to one-liners):
+- `MessageRow.tsx` `renderBody()` switch: one `case KIND_STREAM_MESSAGE_MCP_APP`
+  arm delegating to `<McpAppMessage>` wrapped in
+  `<FeatureGate feature="mcpApps">` (fallback: render `content` as plain
+  markdown — the built-in graceful degrade when the flag is off).
+- `desktop/src/shared/constants/kinds.ts`: mirror the four kind numbers
+  (keep in sync with `mobile/lib/shared/relay/nostr_models.dart` per repo
+  convention if/when mobile follows).
+
+## 6. Security model
+
+- **Signer gate** (config-nudge precedent): render a 40009/30178 only when
+  the event signer is a known agent pubkey (`isKnownAgentPubkey`); otherwise
+  fall back to plaintext content. ACTION results are only accepted from the
+  same signer as the anchor.
+- **Content integrity**: widget HTML is content-addressed; the desktop
+  verifies the `blob` sha256 before injecting. Size cap (default 1 MiB).
+- **Iframe sandbox**: mcp-ui defaults
+  (`allow-scripts allow-same-origin allow-forms`) are safe *only because* the
+  proxy lives on the relay origin, not the app origin. Never point
+  `sandbox.url` at a Tauri-served page.
+- **CSP**: default-deny network; allow only the relay origin (for
+  media/blob fetches). Widgets requesting broader CSP declare it in the
+  payload; v1 policy is to ignore requests beyond the relay origin.
+- **No Tauri IPC** reachable from the guest frame (different origin +
+  sandbox), and `onOpenLink` always confirms with the user.
+- **Kill switch**: the `mcpApps` preview flag, off by default.
+
+## 7. Agent side — how widgets get published
+
+Design principle (chosen over interception alternatives — see §9.1): **the
+agent is the only party that touches its MCP servers.** Widgets are posted
+and serviced by deliberate agent action through `buzz-cli`, the same pattern
+as every other agent-facing capability (messages, canvases, uploads, diffs),
+taught the same way — in the harness base prompt. The harness never opens
+MCP connections and never sits in the tool-call path.
+
+**CLI subcommands** (per AGENTS.md: agent-facing operations go in
+`buzz-cli` first):
+
+```bash
+buzz app post   --channel <uuid> [--thread <hex>] --tool <name> \
+                --html <file|-> [--input <json>] [--result <json>] \
+                --fallback "text for non-supporting clients"
+buzz app update --instance <uuid> --result <json>   # publishes 30178 (live state)
+buzz app result --action <event-id> --result <json> # publishes 43101 for a 43100
+```
+
+`app post` uploads the HTML via Blossom, mints the instance uuid, publishes
+the 40009. The agent decides to post a widget the same way it decides to
+post a diff.
+
+**Action loop (phase 2): actions are agent turns.** The widget is a UI for
+talking to the agent:
+
+1. Desktop publishes kind-43100 (`p`-tagged to the widget's agent).
+2. The harness — which already routes channel events into agent turns —
+   converts it into a structured prompt on the existing turn queue:
+   *"MCP App action on instance `<uuid>`: call `<tool>` with `<args>`,
+   then publish the result with `buzz app result --action <id> …`."*
+3. The agent executes the tool **inside its own session** — same server
+   instance, same auth, no state divergence — and runs `buzz app result`
+   (and `buzz app update` if the widget's data changed).
+4. The desktop's pending `onCallTool` resolves on the 43101.
+
+Latency is an agent turn (seconds to tens of seconds) — the §5 pending/
+timeout UX is sized for that, and every interaction lands in the
+conversation record.
+
+**Phase 4: automatic posting for stock MCP Apps servers — via the base
+prompt, not machinery.** A new section in `buzz-acp`'s `base_prompt.md`
+teaches: *when a tool you called declares an interactive UI
+(`_meta.ui.resourceUri`), read its `ui://` template through your MCP
+resource access and post it with `buzz app post`, passing the tool's input
+and result.* No interception, no side-channel connections, no new
+processes. Requirements and accepted trades:
+
+- The agent runtime must support MCP resource reads (Claude Code does —
+  `ListMcpResources`/`ReadMcpResource`; verify Codex and Goose during
+  implementation). Runtimes without resource access still have the full
+  manual path (`--html` from any file the agent can produce).
+- Capture is prompt-driven, therefore probabilistic, not guaranteed. This
+  is the same reliability class as every other base-prompt behavior the
+  harness relies on, and it is the accepted trade for keeping the harness
+  out of the agent's tool traffic (§9.1).
+
+## 8. Feature flag
+
+Entry added to `preview-features.json` (root manifest → auto-appears in
+Settings → Experiments, off by default):
+
+```json
+{
+  "id": "mcpApps",
+  "name": "MCP Apps",
+  "description": "Render interactive agent apps (MCP Apps widgets) inside messages",
+  "platforms": ["desktop"]
+}
+```
+
+Everything user-visible sits behind `<FeatureGate feature="mcpApps">` /
+`useFeatureEnabled("mcpApps")`.
+
+## 9. Phasing & open questions
+
+| Phase | Scope | Proves |
+|---|---|---|
+| 0 | kinds + ingest scopes + manifest entry + sandbox route | relay plumbing |
+| 1 | `buzz app post` + read-only rendering (no handlers wired) | Blossom → sandbox pipeline end-to-end |
+| 2 | ACTION/RESULT round-trip: `onCallTool` → 43100 → harness turn prompt → `buzz app result` → 43101 | the interaction bridge |
+| 3 | 30178 live state (`buzz app update`) + `AppRendererHandle` notifications | live widgets via relay fan-out |
+| 4 | `base_prompt.md` capture section (read `ui://` template → `buzz app post`) | stock MCP Apps servers work with no per-agent code |
+
+Open questions (decide before the phase that needs them):
+
+1. **ACP surfacing** (phase 4): **RESOLVED 2026-07 — automatic detection is
+   not viable through the adapters, and interception below them was
+   considered and rejected; capture is deliberate agent action via the base
+   prompt (§7).** Evidence from adapter source:
+   - `zed-industries/claude-code-acp` (`src/tools.ts`,
+     `toAcpContentUpdate`/`toAcpContentBlock`): tool results are converted
+     to text/image ACP content blocks only — no embedded-resource case, no
+     `_meta` passthrough, no `rawOutput` of MCP results. Unknown content
+     types are flattened via `JSON.stringify` into text. A UI resource
+     would not survive.
+   - `agentclientprotocol/codex-acp` (`src/CodexToolCallMapper.ts`,
+     `createMcpToolCallUpdate`): much richer — MCP calls are tagged
+     `_meta.is_mcp_tool_call` with `rawInput {server, tool, arguments}`
+     and `rawOutput {result, error}` carrying Codex's `McpToolCallResult`.
+     Whether `_meta.ui` survives inside `result` depends on Codex core's
+     serialization — but even if it does, it is Codex-only.
+   - `buzz-acp` itself parses session updates as raw `serde_json::Value`
+     (no typed-schema ceiling) and reads only `title`/`kind`/`status`/
+     `content.text` today — so harness-side changes are unconstrained.
+   Conclusion: per-adapter sniffing is dead on Claude Code and fragile on
+   Codex. An MCP stdio proxy wrapped around the harness-granted server
+   commands would see the true `CallToolResult` and was evaluated as an
+   alternative — rejected by design choice: it puts a process in every
+   tool call's path and has no precedent in this repo, whose established
+   pattern for agent-facing capability is deliberate action through
+   `buzz-cli` taught in the base prompt. Upstream PRs adding
+   resource/`_meta` forwarding to the adapters remain worth filing
+   opportunistically; if they land, passive detection can be revisited as
+   a pure enhancement (the event schema does not change).
+2. **Multi-viewer semantics** (post-v1): shared widget state is the default;
+   per-viewer private state would need NIP-44-encrypted STATE events or
+   p-gating — deliberately deferred.
+3. **remoteDom** content type (mcp-ui supports it alongside rawHtml):
+  skipped for v1; iframe/rawHtml only.
+4. **Bundle size**: `@mcp-ui/client` + ext-apps in the desktop bundle —
+   lazy-load via `React.lazy` like `DiffMessage` already does.
+
+## 10. Merge-conflict footprint (fork hygiene)
+
+Upstream files touched, all single-line-scale insertions at list-like sites:
+
+| File | Change |
+|---|---|
+| `crates/buzz-core/src/kind.rs` | 4 constants + 4 `ALL_KINDS` entries (+1 replaceable assert) |
+| `crates/buzz-relay/src/handlers/ingest.rs` | 4 match arms in `required_scope_for_kind()` |
+| `crates/buzz-relay/src/router.rs` | 1 route (`/app-sandbox/`) |
+| `desktop/src/features/messages/ui/MessageRow.tsx` | 1 case arm |
+| `desktop/src/shared/constants/kinds.ts` | 4 mirrored constants |
+| `preview-features.json` | 1 manifest entry |
+| `desktop/package.json` | 1 dependency |
+| `crates/buzz-acp/src/base_prompt.md` | 1 CLI-table row + 1 capture section |
+| `crates/buzz-acp/src/filter.rs` (+ queue glue) | route kind-43100 → structured turn prompt |
+
+Everything else is new files under `docs/`, `features/mcp-apps/`,
+`crates/buzz-cli` (new subcommand module), and a static sandbox page.
+Implementing the official spec (not a bespoke protocol) keeps this
+upstreamable — consider opening an issue with block/buzz before building far.
