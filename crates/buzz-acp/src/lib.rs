@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod acp;
+mod app_actions;
 mod config;
 mod engram_fetch;
 mod filter;
@@ -1456,6 +1457,7 @@ async fn tokio_main() -> Result<()> {
     let dedup_mode = config.dedup_mode;
     let mut queue =
         EventQueue::new(dedup_mode).with_in_flight_deadline(config.max_turn_duration_secs);
+    let mut action_dedup = app_actions::ActionDedup::new();
 
     // Online means the harness can receive work, not merely that its socket is
     // connected. Publishing after channel subscriptions gives desktop callers
@@ -2128,6 +2130,15 @@ async fn tokio_main() -> Result<()> {
                             // buzz_event.event (needed for mode gate below).
                             let author_hex = buzz_event.event.pubkey.to_hex();
                             let event_id_hex = buzz_event.event.id.to_hex();
+                            let is_app_action = app_actions::is_app_action(&buzz_event.event);
+                            if is_app_action && action_dedup.contains(&event_id_hex) {
+                                tracing::warn!(
+                                    action_id = %event_id_hex,
+                                    channel_id = %buzz_event.channel_id,
+                                    "duplicate MCP App action ignored"
+                                );
+                                continue;
+                            }
                             // Clone for the non-cancelling steer fork, which
                             // needs the event to render the steer body. The
                             // clone is unconditional because we don't know
@@ -2152,6 +2163,10 @@ async fn tokio_main() -> Result<()> {
                             // guard's cleanup may race with this add, leaving a
                             // cosmetic stale 👀. Acceptable — see ReactionGuard docs.
                             if accepted {
+                                if is_app_action {
+                                    let inserted = action_dedup.insert_if_new(event_id_hex.clone());
+                                    debug_assert!(inserted, "MCP App action was checked before queueing");
+                                }
                                 let rc = ctx.rest_client.clone();
                                 let eid = event_id_hex.clone();
                                 tokio::spawn(async move {

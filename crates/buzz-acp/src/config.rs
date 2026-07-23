@@ -1154,13 +1154,13 @@ pub fn resolve_channel_filters(
 
     match config.subscribe_mode {
         SubscribeMode::Mentions => {
-            let kinds = config.kinds_override.clone().unwrap_or_else(|| {
+            let kinds = include_app_actions(config.kinds_override.clone().unwrap_or_else(|| {
                 vec![
                     KIND_STREAM_MESSAGE,
                     KIND_WORKFLOW_APPROVAL_REQUESTED,
                     KIND_STREAM_REMINDER,
                 ]
-            });
+            }));
             let require_mention = !config.no_mention_filter;
             for ch in &target_channels {
                 result.insert(
@@ -1177,7 +1177,7 @@ pub fn resolve_channel_filters(
                 result.insert(
                     *ch,
                     ChannelFilter {
-                        kinds: config.kinds_override.clone(),
+                        kinds: include_app_actions_opt(config.kinds_override.clone()),
                         require_mention: false,
                     },
                 );
@@ -1212,7 +1212,7 @@ pub fn resolve_channel_filters(
                     result.insert(
                         *ch,
                         ChannelFilter {
-                            kinds: merged_kinds,
+                            kinds: include_app_actions_opt(merged_kinds),
                             require_mention,
                         },
                     );
@@ -1259,17 +1259,19 @@ pub fn resolve_dynamic_channel_filter(
 
     match config.subscribe_mode {
         SubscribeMode::Mentions => Some(ChannelFilter {
-            kinds: Some(config.kinds_override.clone().unwrap_or_else(|| {
-                vec![
-                    KIND_STREAM_MESSAGE,
-                    KIND_WORKFLOW_APPROVAL_REQUESTED,
-                    KIND_STREAM_REMINDER,
-                ]
-            })),
+            kinds: Some(include_app_actions(
+                config.kinds_override.clone().unwrap_or_else(|| {
+                    vec![
+                        KIND_STREAM_MESSAGE,
+                        KIND_WORKFLOW_APPROVAL_REQUESTED,
+                        KIND_STREAM_REMINDER,
+                    ]
+                }),
+            )),
             require_mention: !config.no_mention_filter,
         }),
         SubscribeMode::All => Some(ChannelFilter {
-            kinds: config.kinds_override.clone(),
+            kinds: include_app_actions_opt(config.kinds_override.clone()),
             require_mention: false,
         }),
         SubscribeMode::Config => {
@@ -1306,11 +1308,23 @@ pub fn resolve_dynamic_channel_filter(
             }
 
             Some(ChannelFilter {
-                kinds: merged_kinds,
+                kinds: include_app_actions_opt(merged_kinds),
                 require_mention,
             })
         }
     }
+}
+
+/// Add kind-43100 to constrained relay filters; wildcard filters already include it.
+fn include_app_actions_opt(kinds: Option<Vec<u32>>) -> Option<Vec<u32>> {
+    kinds.map(include_app_actions)
+}
+
+fn include_app_actions(mut kinds: Vec<u32>) -> Vec<u32> {
+    if !kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION) {
+        kinds.push(buzz_core::kind::KIND_MCP_APP_ACTION);
+    }
+    kinds
 }
 
 fn rule_applies_to_channel(rule: &SubscriptionRule, channel_id: Uuid) -> bool {
@@ -1420,7 +1434,10 @@ mod tests {
         let result = resolve_channel_filters(&config, &channels, &[]);
 
         let f = result.get(&channels[0]).unwrap();
-        assert_eq!(f.kinds.as_ref().unwrap(), &[1, 7]);
+        let kinds = f.kinds.as_ref().unwrap();
+        assert!(kinds.contains(&1));
+        assert!(kinds.contains(&7));
+        assert!(kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION));
     }
 
     #[test]
@@ -1651,7 +1668,10 @@ mod tests {
         let result = resolve_channel_filters(&config, &channels, &[]);
 
         let f = result.get(&channels[0]).unwrap();
-        assert_eq!(f.kinds.as_ref().unwrap(), &[9, 7]);
+        let kinds = f.kinds.as_ref().unwrap();
+        assert!(kinds.contains(&9));
+        assert!(kinds.contains(&7));
+        assert!(kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION));
     }
 
     #[test]
@@ -1687,7 +1707,9 @@ mod tests {
         let result = resolve_channel_filters(&config, &[ch], &rules);
         assert_eq!(result.len(), 1);
         let f = result.get(&ch).unwrap();
-        assert_eq!(f.kinds.as_ref().unwrap(), &[9]);
+        let kinds = f.kinds.as_ref().unwrap();
+        assert!(kinds.contains(&9));
+        assert!(kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION));
         assert!(!f.require_mention);
     }
 
