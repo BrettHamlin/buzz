@@ -256,6 +256,24 @@ pub enum AppCmd {
         #[arg(long)]
         fallback: String,
     },
+    /// Publish the latest live state for an MCP app widget instance
+    Update {
+        /// MCP app instance UUID
+        #[arg(long)]
+        instance: String,
+        /// JSON state result for the widget
+        #[arg(long)]
+        result: String,
+    },
+    /// Publish a result for a referenced MCP app action
+    Result {
+        /// MCP app action event ID (64-character hex)
+        #[arg(long)]
+        action: String,
+        /// JSON result returned to the widget
+        #[arg(long)]
+        result: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1887,7 +1905,7 @@ mod tests {
         }
 
         let cmd = Cli::command();
-        assert_eq!(names(&cmd, "app"), vec!["post"]);
+        assert_eq!(names(&cmd, "app"), vec!["post", "result", "update"]);
         assert_eq!(
             names(&cmd, "agents"),
             vec![
@@ -2015,7 +2033,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
-            ("app", 1),
+            ("app", 3),
             ("agents", 5),
             ("canvas", 2),
             ("channels", 16),
