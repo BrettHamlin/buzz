@@ -38,6 +38,7 @@ graph TD
   I0[I0 Land spec + flag entry]
   I0 --> R1[R1 Kind registry]
   I0 --> R3[R3 Sandbox proxy route]
+  I0 --> R4[R4 Dedicated widget upload]
   I0 --> D1[D1 Kind mirrors + event parsing]
   I0 --> D2[D2 Blob fetch + verify]
   R1 --> R2[R2 Ingest scopes + relay tests]
@@ -150,12 +151,35 @@ the ext-apps double-iframe proxy contract. New handler module in
 
 ---
 
+### R4 — Dedicated MCP App widget upload
+**Size:** S · **Depends:** I0 · **Phase:** 0
+
+Add authenticated `PUT /app-upload` as the only HTML upload door for MCP App
+widgets. Reuse the host-derived tenant binding, NIP-43 membership gate,
+BUD-02 hash validation, upload rate/concurrency controls, moderation record,
+and content-addressed sidecar pipeline. Do not pass it through generic upload
+sniffing/dispatch.
+
+**Acceptance criteria**
+- Request contract is exactly normalized `Content-Type: text/html`; body is
+  valid UTF-8 and capped at 1 MiB during its first read (never the generic
+  roughly 100 MiB file limit).
+- The widget path stores exact MIME `application/vnd.buzz.mcp-app` and an
+  attachment-only extension/sidecar; media GET responds with attachment,
+  `nosniff`, and `CSP: default-src 'none'`.
+- Generic `/upload` and `/media/upload` still return 415 for HTML.
+- Integration transcript covers authenticated upload, stored MIME, byte
+  round-trip, non-executable response headers, and generic-route regression.
+- `cargo test -p buzz-media`, `just test`, and `just ci` green.
+
+---
+
 ### C1 — `buzz app post` subcommand
 **Size:** M · **Depends:** R1 · **Phase:** 1
 
 New `app` subcommand group in `crates/buzz-cli` (new module `app.rs`;
 wire REST/WS in `client.rs` per repo convention). `post` uploads HTML via
-Blossom, mints instance uuid, publishes 40009 with spec §3.1 tag layout
+the dedicated `/app-upload` door, mints instance uuid, publishes 40009 with spec §3.1 tag layout
 (`--html <file|->`, `--input`, `--result`, `--fallback`, `--channel`,
 `--thread`, `--tool`).
 

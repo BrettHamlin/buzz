@@ -3,6 +3,7 @@
 //! Routes:
 //!   PUT  /upload                — BUD-02 exact-byte upload (auth required)
 //!   PUT  /media/upload          — temporary media-only legacy alias
+//!   PUT  /app-upload            — bounded authenticated MCP App HTML upload
 //!   GET  /media/{sha256_ext}    — BUD-01 serve blob
 //!   HEAD /media/{sha256_ext}    — BUD-01 existence check
 
@@ -44,6 +45,7 @@ pub(crate) struct AuthenticatedUpload {
 enum UploadRouteMode {
     Upload,
     LegacyMedia,
+    App,
 }
 
 fn should_stream_as_video(sniff: &[u8]) -> bool {
@@ -55,6 +57,7 @@ fn upload_route_mode(path: &str) -> Result<UploadRouteMode, MediaError> {
     match path {
         "/upload" => Ok(UploadRouteMode::Upload),
         "/media/upload" => Ok(UploadRouteMode::LegacyMedia),
+        "/app-upload" => Ok(UploadRouteMode::App),
         _ => Err(MediaError::NotFound),
     }
 }
@@ -335,7 +338,7 @@ pub async fn upload_blob(
     }
     let replay = futures_util::stream::iter(replay_chunks.into_iter().map(Ok)).chain(source);
 
-    let mut descriptor = if should_stream_as_video(&sniff) {
+    let descriptor = if should_stream_as_video(&sniff) {
         // Video path: stream body directly to disk — never fully buffered in RAM.
         let content_length = headers
             .get("content-length")
@@ -399,6 +402,60 @@ pub async fn upload_blob(
         }
     };
 
+    complete_upload(&state, &auth, descriptor).await
+}
+
+/// PUT `/app-upload` for a bounded, authenticated MCP App HTML document.
+///
+/// This route never uses the generic upload sniff-and-dispatch path. Its
+/// normalized `Content-Type: text/html` contract selects the widget pipeline;
+/// that pipeline validates UTF-8, preserves BUD-02 hash binding, and stores
+/// the vendor MIME which the media reader always serves as an attachment.
+#[allow(private_interfaces)]
+pub async fn upload_app(
+    State(state): State<Arc<AppState>>,
+    auth: AuthenticatedUpload,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Result<Json<BlobDescriptor>, MediaError> {
+    if auth.route_mode != UploadRouteMode::App {
+        return Err(MediaError::NotFound);
+    }
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        != Some("text/html")
+    {
+        return Err(MediaError::DisallowedContentType("text/html".to_string()));
+    }
+
+    // This is the first and only body read for the app route. Keep this hard
+    // cap independent from generic upload configuration and router layering.
+    let body = axum::body::to_bytes(body, buzz_media::MCP_APP_MAX_BYTES)
+        .await
+        .map_err(|_| MediaError::FileTooLarge {
+            size: 0,
+            max: buzz_media::MCP_APP_MAX_BYTES as u64,
+        })?;
+    let attribution = upload_attribution(&state, &auth, &headers).await;
+    let descriptor = buzz_media::process_widget_upload(
+        &state.media_storage,
+        &state.config.media,
+        &auth.tenant,
+        &auth.auth_event,
+        body,
+        attribution,
+    )
+    .await?;
+
+    complete_upload(&state, &auth, descriptor).await
+}
+
+async fn complete_upload(
+    state: &AppState,
+    auth: &AuthenticatedUpload,
+    mut descriptor: BlobDescriptor,
+) -> Result<Json<BlobDescriptor>, MediaError> {
     rewrite_descriptor_urls_for_tenant(
         &mut descriptor,
         &state.config.relay_url,
