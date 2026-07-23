@@ -18,7 +18,7 @@ const relayEventSchema = z
   .object({
     id: z.string().min(1),
     pubkey: z.string().min(1),
-    created_at: z.number().finite().nonnegative(),
+    created_at: z.number().finite().int().nonnegative(),
     kind: z.number().int(),
     tags: z.array(z.array(z.string())),
     content: z.string(),
@@ -212,6 +212,40 @@ function parseWidgetBlob(
       );
 }
 
+function parseResultBlob(
+  tags: readonly string[][],
+): McpAppParseResult<McpAppBlob> {
+  const blobTags = tags.filter((tag) => tag[0] === "blob");
+  const matches = blobTags.filter(
+    (tag) => tag.length === 5 && tag[4] === "result",
+  );
+  if (matches.length === 0) {
+    return blobTags.length === 0
+      ? failure("missing_tag", "Missing required result blob tag.")
+      : failure(
+          "invalid_tag",
+          'Expected one five-element result blob tag ending in "result".',
+        );
+  }
+  if (matches.length !== 1) {
+    return failure(
+      "invalid_tag",
+      "Expected exactly one five-element result blob tag.",
+    );
+  }
+  const parsed = blobSchema.safeParse({
+    url: matches[0]?.[1],
+    sha256: matches[0]?.[2],
+    mime: matches[0]?.[3],
+  });
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : failure(
+        "invalid_tag",
+        "Result blob URL, SHA-256, or MIME type is invalid.",
+      );
+}
+
 function parsePayload<T>(
   raw: string,
   schema: z.ZodType<T>,
@@ -251,7 +285,7 @@ function parseInlineOrBlobPayload<T>(
       : parsed;
   }
 
-  const blob = parseWidgetBlob(event.tags);
+  const blob = parseResultBlob(event.tags);
   return blob.ok
     ? { ok: true, value: { source: "blob", blob: blob.value } }
     : blob;
@@ -346,14 +380,16 @@ export function parseMcpAppActionResult(
 }
 
 /**
- * Sort state events from oldest to newest. The Nostr id is the deterministic
- * tie-breaker when two replacement events share a created_at second.
+ * Orders replacement candidates with the relay's canonical winner first.
+ * Consumers select index zero: higher created_at wins, and equal timestamps
+ * resolve to the lexicographically lower event id (relay retention is DESC,
+ * then id ASC).
  */
 export function compareMcpAppStateLatest(
   left: Pick<McpAppState, "createdAt" | "id">,
   right: Pick<McpAppState, "createdAt" | "id">,
 ): number {
   if (left.createdAt !== right.createdAt)
-    return left.createdAt - right.createdAt;
+    return right.createdAt - left.createdAt;
   return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }

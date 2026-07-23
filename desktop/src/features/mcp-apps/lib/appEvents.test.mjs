@@ -17,6 +17,10 @@ import {
 
 const SHA256 = "a".repeat(64);
 
+function resultBlob(url = "https://relay.example.test/results/weather.json") {
+  return ["blob", url, "b".repeat(64), "application/json", "result"];
+}
+
 function event(overrides = {}) {
   return {
     id: "event-id",
@@ -84,6 +88,13 @@ test("parseMcpAppAnchor rejects junk app JSON without throwing", () => {
     }),
   );
   assertFailure(result, "invalid_json");
+});
+
+test("parseMcpAppAnchor rejects a fractional created_at timestamp", () => {
+  assertFailure(
+    parseMcpAppAnchor(event({ created_at: 100.5 })),
+    "invalid_event",
+  );
 });
 
 test("parseMcpAppAnchor enforces the payload bound at n and n + 1 bytes", () => {
@@ -170,6 +181,85 @@ test("parseMcpAppAnchor rejects a result blob masquerading as the only widget bl
   assertFailure(result, "missing_tag");
 });
 
+test("parseMcpAppState accepts an offloaded result blob with the role-tag wire shape", () => {
+  const state = parseMcpAppState(
+    event({
+      id: "state-blob-id",
+      kind: KIND_MCP_APP_STATE,
+      content: "",
+      tags: [["d", "instance-id"], resultBlob()],
+    }),
+  );
+  assert.equal(state.ok, true);
+  if (state.ok) {
+    assert.deepEqual(state.value.payload, {
+      source: "blob",
+      blob: {
+        url: "https://relay.example.test/results/weather.json",
+        sha256: "b".repeat(64),
+        mime: "application/json",
+      },
+    });
+  }
+});
+
+test("parseMcpAppActionResult accepts an offloaded result blob with the role-tag wire shape", () => {
+  const result = parseMcpAppActionResult(
+    event({
+      id: "result-blob-id",
+      kind: KIND_MCP_APP_ACTION_RESULT,
+      content: "",
+      tags: [
+        ["h", "channel-id"],
+        ["e", "action-id"],
+        ["instance", "instance-id"],
+        resultBlob(),
+      ],
+    }),
+  );
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.value.payload.source, "blob");
+});
+
+test("offloaded state and result payloads reject malformed blob-role tags", () => {
+  const state = parseMcpAppState(
+    event({
+      kind: KIND_MCP_APP_STATE,
+      content: "",
+      tags: [
+        ["d", "instance-id"],
+        [
+          "blob",
+          "https://relay.example.test/state.json",
+          SHA256,
+          "application/json",
+        ],
+      ],
+    }),
+  );
+  assertFailure(state, "invalid_tag");
+
+  const result = parseMcpAppActionResult(
+    event({
+      kind: KIND_MCP_APP_ACTION_RESULT,
+      content: "",
+      tags: [
+        ["h", "channel-id"],
+        ["e", "action-id"],
+        ["instance", "instance-id"],
+        [
+          "blob",
+          "https://relay.example.test/result.json",
+          SHA256,
+          "application/json",
+          "not-result",
+        ],
+      ],
+    }),
+  );
+  assertFailure(result, "invalid_tag");
+});
+
 test("parseMcpAppState and parseMcpAppActionResult parse inline payloads", () => {
   const state = parseMcpAppState(
     event({
@@ -209,19 +299,19 @@ test("parseMcpAppState and parseMcpAppActionResult parse inline payloads", () =>
   }
 });
 
-test("compareMcpAppStateLatest uses created_at then id", () => {
-  assert.ok(
-    compareMcpAppStateLatest(
-      { createdAt: 100, id: "a" },
-      { createdAt: 101, id: "z" },
-    ) < 0,
-  );
-  assert.ok(
-    compareMcpAppStateLatest(
-      { createdAt: 100, id: "a" },
-      { createdAt: 100, id: "b" },
-    ) < 0,
-  );
+test("compareMcpAppStateLatest puts the relay canonical winner first", () => {
+  const byRecency = [
+    { createdAt: 100, id: "a" },
+    { createdAt: 101, id: "z" },
+  ].sort(compareMcpAppStateLatest);
+  assert.deepEqual(byRecency[0], { createdAt: 101, id: "z" });
+
+  const sameSecond = [
+    { createdAt: 100, id: "b" },
+    { createdAt: 100, id: "a" },
+  ].sort(compareMcpAppStateLatest);
+  const latest = sameSecond[0];
+  assert.deepEqual(latest, { createdAt: 100, id: "a" });
 });
 
 test("MCP App kind constants remain pinned to relay literals", () => {
