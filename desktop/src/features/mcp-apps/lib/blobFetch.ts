@@ -76,7 +76,10 @@ async function proxyUrlForBlob(url: string): Promise<string> {
     );
   }
 
-  return mediaProxyUrl(port, `${parsed.pathname.slice("/media/".length)}${parsed.search}`);
+  return mediaProxyUrl(
+    port,
+    `${parsed.pathname.slice("/media/".length)}${parsed.search}`,
+  );
 }
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
