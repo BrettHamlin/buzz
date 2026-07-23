@@ -113,7 +113,11 @@ fn build_post_event(
     tags.extend([
         tag(&["instance", &instance])?,
         tag(&["tool", &plan.tool])?,
-        tag(&["blob", &html.url, &html.sha256, &html.mime_type])?,
+        // `/app-upload` stores the hardened vendor MIME so the relay always
+        // serves the object as an attachment. The event's semantic blob tag
+        // remains `text/html`: that is the MCP app document format clients
+        // understand, independent of the storage safety label.
+        tag(&["blob", &html.url, &html.sha256, HTML_MIME])?,
         tag(&["app", &app_json])?,
     ]);
     if let Some(result) = result {
@@ -155,7 +159,7 @@ pub async fn dispatch(cmd: crate::AppCmd, client: &BuzzClient) -> Result<(), Cli
             )?;
             let mut stdin = std::io::stdin().lock();
             let html_bytes = read_html_bytes(&html, &mut stdin)?;
-            let html_blob = client.upload_bytes_with_mime(html_bytes, HTML_MIME).await?;
+            let html_blob = client.upload_app_html(html_bytes).await?;
             let result_blob = match plan.result_upload.as_ref() {
                 Some(bytes) => Some(
                     client
@@ -221,7 +225,11 @@ mod tests {
         let event = build_post_event(
             &plan,
             instance,
-            &blob("https://relay/widget", "html-hash", HTML_MIME),
+            &blob(
+                "https://relay/widget",
+                "html-hash",
+                "application/vnd.buzz.mcp-app",
+            ),
             None,
         )
         .expect("event builder")

@@ -232,12 +232,10 @@ buzz messages delete --event "$REPLY_ID" | jq .
 
 ### 6.4 MCP App Widgets
 
-**Blocked until PAR-223 lands.** The local relay must first accept and retain
-kind-40009 app-anchor events. Do not treat this runbook as live verification
-until that dependency is available.
-
-Once PAR-223 is available, upload a small widget and verify the create response
-includes the generated instance UUID. This uses the `CHANNEL_ID` from §6.1.
+The widget HTML is sent only to the authenticated `PUT /app-upload` admission
+route with the exact bare `Content-Type: text/html`. It is never retried through
+the generic `/upload` or legacy `/media/upload` routes. The optional oversized
+JSON result remains a generic attachment upload. Use the `CHANNEL_ID` from §6.1.
 
 ```bash
 printf '%s' '<!doctype html><main>Hello from Buzz app</main>' > /tmp/buzz-app-widget.html
@@ -250,6 +248,18 @@ APP_POST=$(buzz app post \
   --fallback "Open this app in a supported Buzz client.")
 echo "$APP_POST" | jq .
 # Expected: {"event_id":"...","accepted":true,"message":"...","instance":"<uuid>"}
+```
+
+To prove `--html -` preserves the exact standard-input bytes, use the same
+command with a pipe (do not add a trailing newline unless it is part of the
+widget):
+
+```bash
+printf '%s' '<!doctype html><main>stdin widget</main>' | buzz app post \
+  --channel "$CHANNEL_ID" \
+  --tool "example.stdin" \
+  --html - \
+  --fallback "Open this app in a supported Buzz client." | jq .
 ```
 
 For the offload path, pass a valid JSON result larger than 65,536 bytes and
