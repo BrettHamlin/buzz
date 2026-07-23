@@ -4,18 +4,11 @@
 //! action into instructions for the managed agent, which performs the tool
 //! call and publishes the result from its own session.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
+use buzz_core::kind::KIND_MCP_APP_ACTION;
 use nostr::Event;
 use serde::Deserialize;
-
-/// Relay kind for an MCP App action.
-///
-/// Kept local until `buzz-core` exports the shared kind constant on this
-/// branch. The wire value is part of the MCP App event contract.
-pub(crate) const KIND_MCP_APP_ACTION: u32 = 43_100;
-
-const ACTION_DEDUP_LIMIT: usize = 12_000;
 
 /// A successfully validated tool-call action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,20 +116,21 @@ pub(crate) fn format_prompt(event: &Event, action: &AppAction) -> String {
     )
 }
 
-/// Bounded, process-local deduplication for accepted action event IDs.
+/// Process-lifetime deduplication for accepted action event IDs.
 ///
 /// Relay reconnect handling may replay an event. Normal queue deduplication is
 /// intentionally mode-dependent, so app actions use their own id-based guard.
+/// An action ID must never become eligible again during the harness lifetime:
+/// otherwise an attacker could flood the bounded cache and replay an evicted
+/// action.
 pub(crate) struct ActionDedup {
     seen: HashSet<String>,
-    order: VecDeque<String>,
 }
 
 impl ActionDedup {
     pub(crate) fn new() -> Self {
         Self {
             seen: HashSet::new(),
-            order: VecDeque::new(),
         }
     }
 
@@ -144,12 +138,6 @@ impl ActionDedup {
     pub(crate) fn insert_if_new(&mut self, event_id: String) -> bool {
         if !self.seen.insert(event_id.clone()) {
             return false;
-        }
-        self.order.push_back(event_id);
-        if self.order.len() > ACTION_DEDUP_LIMIT {
-            if let Some(expired) = self.order.pop_front() {
-                self.seen.remove(&expired);
-            }
         }
         true
     }

@@ -1321,8 +1321,8 @@ fn include_app_actions_opt(kinds: Option<Vec<u32>>) -> Option<Vec<u32>> {
 }
 
 fn include_app_actions(mut kinds: Vec<u32>) -> Vec<u32> {
-    if !kinds.contains(&crate::app_actions::KIND_MCP_APP_ACTION) {
-        kinds.push(crate::app_actions::KIND_MCP_APP_ACTION);
+    if !kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION) {
+        kinds.push(buzz_core::kind::KIND_MCP_APP_ACTION);
     }
     kinds
 }
@@ -1437,7 +1437,7 @@ mod tests {
         let kinds = f.kinds.as_ref().unwrap();
         assert!(kinds.contains(&1));
         assert!(kinds.contains(&7));
-        assert!(kinds.contains(&crate::app_actions::KIND_MCP_APP_ACTION));
+        assert!(kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION));
     }
 
     #[test]
@@ -1671,7 +1671,7 @@ mod tests {
         let kinds = f.kinds.as_ref().unwrap();
         assert!(kinds.contains(&9));
         assert!(kinds.contains(&7));
-        assert!(kinds.contains(&crate::app_actions::KIND_MCP_APP_ACTION));
+        assert!(kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION));
     }
 
     #[test]
@@ -1709,7 +1709,7 @@ mod tests {
         let f = result.get(&ch).unwrap();
         let kinds = f.kinds.as_ref().unwrap();
         assert!(kinds.contains(&9));
-        assert!(kinds.contains(&crate::app_actions::KIND_MCP_APP_ACTION));
+        assert!(kinds.contains(&buzz_core::kind::KIND_MCP_APP_ACTION));
         assert!(!f.require_mention);
     }
 

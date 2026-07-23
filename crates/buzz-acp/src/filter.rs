@@ -693,7 +693,7 @@ mod tests {
         let instance = uuid::Uuid::new_v4().to_string();
         let content = r#"{"method":"tools/call","params":{"name":"weather","arguments":{}}}"#;
         let valid = EventBuilder::new(
-            Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            Kind::Custom(buzz_core::kind::KIND_MCP_APP_ACTION as u16),
             content,
         )
         .tags([
@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(matched.unwrap().prompt_tag, "mcp-app-action");
 
         let wrong_target = EventBuilder::new(
-            Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            Kind::Custom(buzz_core::kind::KIND_MCP_APP_ACTION as u16),
             content,
         )
         .tags([
@@ -721,7 +721,7 @@ mod tests {
             .is_none());
 
         let malformed = EventBuilder::new(
-            Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            Kind::Custom(buzz_core::kind::KIND_MCP_APP_ACTION as u16),
             "not json",
         )
         .tags([

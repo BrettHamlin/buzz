@@ -1729,7 +1729,7 @@ mod tests {
         let agent = "ab".repeat(32);
         let instance = Uuid::new_v4().to_string();
         let action = nostr::EventBuilder::new(
-            nostr::Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            nostr::Kind::Custom(buzz_core::kind::KIND_MCP_APP_ACTION as u16),
             r#"{"method":"tools/call","params":{"name":"weather","arguments":{"city":"New York"}}}"#,
         )
         .tags([
