@@ -6,13 +6,17 @@
 
 use std::time::Duration;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_core::kind::{
     KIND_MCP_APP_ACTION, KIND_MCP_APP_ACTION_RESULT, KIND_MCP_APP_STATE,
     KIND_STREAM_MESSAGE_MCP_APP,
 };
 use buzz_test_client::{BuzzTestClient, RelayMessage, TestClientError};
-use nostr::{Alphabet, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag, Timestamp};
+use nostr::{
+    Alphabet, EventBuilder, Filter, JsonUtil, Keys, Kind, SingleLetterTag, Tag, Timestamp,
+};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn relay_url() -> String {
     std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string())
@@ -26,8 +30,39 @@ fn relay_http_url() -> String {
         .to_string()
 }
 
+fn relay_server() -> String {
+    let relay = relay_http_url();
+    relay
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .expect("relay URL has an authority")
+        .to_string()
+}
+
 fn sub_id(name: &str) -> String {
     format!("e2e-{name}-{}", uuid::Uuid::new_v4())
+}
+
+fn blossom_upload_auth(keys: &Keys, sha256: &str, server: Option<&str>) -> String {
+    let expiration = (Timestamp::now().as_secs() + 300).to_string();
+    let mut tags = vec![
+        Tag::parse(["t", "upload"]).expect("upload verb tag"),
+        Tag::parse(["x", sha256]).expect("upload hash tag"),
+        Tag::parse(["expiration", expiration.as_str()]).expect("expiration tag"),
+    ];
+    if let Some(server) = server {
+        tags.push(Tag::parse(["server", server]).expect("server tag"));
+    }
+    let event = EventBuilder::new(Kind::from(24242), "MCP App widget upload")
+        .tags(tags)
+        .sign_with_keys(keys)
+        .expect("sign Blossom upload auth");
+    format!(
+        "Nostr {}",
+        URL_SAFE_NO_PAD.encode(event.as_json().as_bytes())
+    )
 }
 
 /// Submit an event via the HTTP bridge and return (accepted, message).
@@ -465,4 +500,266 @@ async fn unauthenticated_mcp_app_submissions_are_rejected() {
         }
         let _ = client.disconnect().await;
     }
+}
+
+/// Dedicated widget upload transcript covering the exact content, auth, and
+/// non-executable-serving contracts. Requires a running relay and media store.
+#[tokio::test]
+#[ignore]
+async fn mcp_app_upload_hardening_transcript() {
+    let client = reqwest::Client::new();
+    let keys = Keys::generate();
+    let mut html =
+        b"<!doctype html><html><body><script>window.widget = true</script></body></html>".to_vec();
+    html.resize(1024 * 1024, b' ');
+    let sha256 = hex::encode(Sha256::digest(&html));
+    let server = relay_server();
+    let authorization = blossom_upload_auth(&keys, &sha256, Some(&server));
+
+    let upload = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header("Authorization", &authorization)
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &sha256)
+        .body(html.clone())
+        .send()
+        .await
+        .expect("PUT /app-upload");
+    assert_eq!(upload.status(), reqwest::StatusCode::OK, "widget upload");
+    let descriptor: Value = upload.json().await.expect("widget descriptor");
+    assert_eq!(descriptor["sha256"], sha256);
+    assert_eq!(descriptor["size"].as_u64(), Some(html.len() as u64));
+    assert_eq!(descriptor["type"], "application/vnd.buzz.mcp-app");
+    assert!(
+        descriptor["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with(".mcpapp")),
+        "widget URL must use the attachment-only sidecar extension"
+    );
+
+    let media = client
+        .get(descriptor["url"].as_str().expect("widget media URL"))
+        .send()
+        .await
+        .expect("GET widget media");
+    assert_eq!(media.status(), reqwest::StatusCode::OK, "widget media read");
+    assert_eq!(
+        media
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/vnd.buzz.mcp-app")
+    );
+    assert_eq!(
+        media
+            .headers()
+            .get("content-disposition")
+            .and_then(|value| value.to_str().ok()),
+        Some("attachment")
+    );
+    assert_eq!(
+        media
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        media
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("default-src 'none'")
+    );
+    assert_eq!(
+        media.bytes().await.expect("widget media bytes").as_ref(),
+        html.as_slice()
+    );
+
+    let unauthenticated = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &sha256)
+        .body(html.clone())
+        .send()
+        .await
+        .expect("unauthenticated app upload");
+    assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let invalid_auth = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header("Authorization", "Nostr not-valid-base64")
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &sha256)
+        .body(html.clone())
+        .send()
+        .await
+        .expect("invalid-auth app upload");
+    assert_eq!(invalid_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong_sha256 = "f".repeat(64);
+    let hash_mismatch = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header(
+            "Authorization",
+            blossom_upload_auth(&keys, &wrong_sha256, None),
+        )
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &wrong_sha256)
+        .body(html.clone())
+        .send()
+        .await
+        .expect("hash-mismatch app upload");
+    assert_eq!(hash_mismatch.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let tag_only_sha256 = "e".repeat(64);
+    let header_only_sha256 = "d".repeat(64);
+    let x_tag_mismatch = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header(
+            "Authorization",
+            blossom_upload_auth(&keys, &tag_only_sha256, None),
+        )
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &header_only_sha256)
+        .body(html.clone())
+        .send()
+        .await
+        .expect("x-tag-mismatch app upload");
+    assert_eq!(x_tag_mismatch.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let server_mismatch = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header(
+            "Authorization",
+            blossom_upload_auth(&keys, &sha256, Some("invalid.example.test")),
+        )
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &sha256)
+        .body(html.clone())
+        .send()
+        .await
+        .expect("server-mismatch app upload");
+    assert_eq!(server_mismatch.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let over_limit = vec![b'x'; 1024 * 1024 + 1];
+    let over_limit_sha256 = hex::encode(Sha256::digest(&over_limit));
+    let too_large = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header(
+            "Authorization",
+            blossom_upload_auth(&keys, &over_limit_sha256, None),
+        )
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &over_limit_sha256)
+        .body(over_limit)
+        .send()
+        .await
+        .expect("oversized app upload");
+    assert_eq!(too_large.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    let non_utf8 = b"<!doctype html>\xff";
+    let non_utf8_sha256 = hex::encode(Sha256::digest(non_utf8));
+    let rejected_utf8 = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header(
+            "Authorization",
+            blossom_upload_auth(&keys, &non_utf8_sha256, None),
+        )
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &non_utf8_sha256)
+        .body(non_utf8.to_vec())
+        .send()
+        .await
+        .expect("non-UTF-8 app upload");
+    assert_eq!(
+        rejected_utf8.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
+    let header_rejected_html = b"<!doctype html><title>wrong type</title>";
+    let header_rejected_sha256 = hex::encode(Sha256::digest(header_rejected_html));
+    for content_type in [
+        None,
+        Some("text/html; charset=utf-8"),
+        Some("Text/HTML"),
+        Some("application/xhtml+xml"),
+    ] {
+        let mut request = client
+            .put(format!("{}/app-upload", relay_http_url()))
+            .header(
+                "Authorization",
+                blossom_upload_auth(&keys, &header_rejected_sha256, None),
+            )
+            .header("X-SHA-256", &header_rejected_sha256);
+        if let Some(content_type) = content_type {
+            request = request.header("Content-Type", content_type);
+        }
+        let response = request
+            .body(header_rejected_html.to_vec())
+            .send()
+            .await
+            .expect("wrong content-type app upload");
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type {content_type:?} must not enter the widget pipeline"
+        );
+    }
+    let absent_sidecar = client
+        .get(format!(
+            "{}/media/{header_rejected_sha256}.mcpapp",
+            relay_http_url()
+        ))
+        .send()
+        .await
+        .expect("GET rejected app sidecar");
+    assert_eq!(absent_sidecar.status(), reqwest::StatusCode::NOT_FOUND);
+
+    for html_attempt in [
+        b"<!doctype html><html><body>canonical</body></html>".as_slice(),
+        "\u{feff}\n<ScRiPt>alert(1)</ScRiPt>".as_bytes(),
+        b"  <section data-widget=\"1\">fragment</section>".as_slice(),
+    ] {
+        let attempt_sha256 = hex::encode(Sha256::digest(html_attempt));
+        let attempt_auth = blossom_upload_auth(&keys, &attempt_sha256, None);
+        for route in ["/upload", "/media/upload"] {
+            let response = client
+                .put(format!("{}{}", relay_http_url(), route))
+                .header("Authorization", &attempt_auth)
+                .header("Content-Type", "text/html")
+                .header("X-SHA-256", &attempt_sha256)
+                .body(html_attempt.to_vec())
+                .send()
+                .await
+                .unwrap_or_else(|error| panic!("PUT {route}: {error}"));
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "generic {route} must keep rejecting HTML"
+            );
+        }
+    }
+}
+
+/// Run this row against a relay started with `BUZZ_REQUIRE_RELAY_MEMBERSHIP=1`.
+/// The request carries valid BUD-02 auth but its signer is intentionally absent
+/// from the host-resolved tenant's `relay_members` table.
+#[tokio::test]
+#[ignore]
+async fn mcp_app_upload_rejects_non_member_on_closed_relay() {
+    let client = reqwest::Client::new();
+    let keys = Keys::generate();
+    let html = b"<!doctype html><title>membership denial</title>";
+    let sha256 = hex::encode(Sha256::digest(html));
+    let response = client
+        .put(format!("{}/app-upload", relay_http_url()))
+        .header("Authorization", blossom_upload_auth(&keys, &sha256, None))
+        .header("Content-Type", "text/html")
+        .header("X-SHA-256", &sha256)
+        .body(html.to_vec())
+        .send()
+        .await
+        .expect("closed-relay membership denial request");
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
 }

@@ -14,6 +14,17 @@ use crate::error::MediaError;
 /// `video/mp4` and `validate_content()` rejects it here.
 const ALLOWED_MIME_TYPES: &[&str] = &["image/jpeg", "image/png", "image/gif", "image/webp"];
 
+/// Stored MIME for authenticated MCP App widget documents.
+///
+/// This deliberately differs from the request's `text/html` contract: media
+/// reads must force these active documents to download rather than render.
+pub const MCP_APP_MIME: &str = "application/vnd.buzz.mcp-app";
+
+/// Maximum size of an MCP App widget document.
+pub const MCP_APP_MAX_BYTES: usize = 1024 * 1024;
+
+const MCP_APP_EXTENSION: &str = "mcpapp";
+
 const MP4_BRANDS: &[[u8; 4]] = &[
     *b"isom", *b"iso2", *b"iso3", *b"iso4", *b"iso5", *b"iso6", *b"iso7", *b"iso8", *b"iso9",
     *b"mp41", *b"mp42", *b"avc1", *b"dash", *b"M4V ",
@@ -90,6 +101,33 @@ const BLOCKED_FILE_MIME_TYPES: &[&str] = &[
     "application/vnd.android.package-archive", // .apk
     "application/x-apple-diskimage",           // .dmg
 ];
+
+/// Detect HTML-like text that has no binary signature for `infer` to classify.
+///
+/// The generic attachment route deliberately accepts opaque text, but browser
+/// parsers do not require a complete document to execute markup. In particular,
+/// a leading BOM/whitespace followed by a mixed-case `<script>` or a fragment
+/// such as `<div ...>` must not bypass the MIME deny-list merely because it is
+/// not an `infer`-recognised full HTML document.
+fn looks_like_html_fragment(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let text = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let Some(tag) = text.strip_prefix('<') else {
+        return false;
+    };
+    let tag = tag.trim_start_matches(|c: char| c.is_ascii_whitespace());
+
+    // HTML tag names are ASCII case-insensitive. A closing tag, declaration,
+    // processing instruction, or any letter-starting element is markup rather
+    // than the plain-text attachment this fallback is intended to admit.
+    matches!(tag.as_bytes().first(), Some(b'/' | b'!' | b'?'))
+        || tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+}
 
 /// Map a sniffed MIME type to a file extension for the generic file path.
 ///
@@ -178,6 +216,14 @@ pub fn validate_file_content(
         return Err(MediaError::DisallowedContentType(mime));
     }
 
+    // `infer` is intentionally signature based, so HTML fragments and
+    // obfuscated text documents otherwise arrive as `None` below. Keep the
+    // generic door closed to active markup even when it is not a complete
+    // `text/html` document.
+    if looks_like_html_fragment(bytes) {
+        return Err(MediaError::DisallowedContentType("text/html".to_string()));
+    }
+
     // 2. Sniff. `None` means no magic signature (text/csv/json/source) — that's
     //    fine for the generic path; treat as opaque binary served as a download.
     match infer::get(bytes) {
@@ -204,6 +250,25 @@ pub fn validate_file_content(
         }
         None => Ok(("application/octet-stream".to_string(), "bin".to_string())),
     }
+}
+
+/// Validate a dedicated MCP App widget document.
+///
+/// The route, not sniffing, supplies the MIME contract: callers must require
+/// normalized `Content-Type: text/html` before invoking this path. The stored
+/// vendor MIME prevents the media serving path from treating the document as
+/// inline HTML, while UTF-8 and the 1 MiB cap preserve the widget contract.
+pub fn validate_widget_content(bytes: &[u8]) -> Result<(String, String), MediaError> {
+    if bytes.len() > MCP_APP_MAX_BYTES {
+        return Err(MediaError::FileTooLarge {
+            size: bytes.len() as u64,
+            max: MCP_APP_MAX_BYTES as u64,
+        });
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(MediaError::DisallowedContentType("text/html".to_string()));
+    }
+    Ok((MCP_APP_MIME.to_string(), MCP_APP_EXTENSION.to_string()))
 }
 
 /// Whether a stored blob should be served inline (rendered in the client) or as
@@ -2415,5 +2480,37 @@ mod tests {
         assert!(!serve_inline("application/octet-stream"));
         assert!(!serve_inline("audio/mpeg"));
         assert!(!serve_inline("text/plain"));
+        assert!(!serve_inline(MCP_APP_MIME));
+    }
+
+    #[test]
+    fn test_widget_content_uses_vendor_mime_and_requires_bounded_utf8() {
+        assert_eq!(
+            validate_widget_content(b"<!doctype html><title>Widget</title>").unwrap(),
+            (MCP_APP_MIME.to_string(), MCP_APP_EXTENSION.to_string())
+        );
+        assert!(matches!(
+            validate_widget_content(&[0xff]),
+            Err(MediaError::DisallowedContentType(mime)) if mime == "text/html"
+        ));
+        assert!(matches!(
+            validate_widget_content(&vec![b'x'; MCP_APP_MAX_BYTES + 1]),
+            Err(MediaError::FileTooLarge { max, .. }) if max == MCP_APP_MAX_BYTES as u64
+        ));
+    }
+
+    #[test]
+    fn generic_file_validation_rejects_html_documents_and_fragments() {
+        let config = test_config();
+        for html in [
+            b"<!doctype html><html><body>widget</body></html>".as_slice(),
+            "\u{feff}\n<ScRiPt>alert(1)</ScRiPt>".as_bytes(),
+            b"  <section data-widget=\"1\">fragment</section>".as_slice(),
+        ] {
+            assert!(matches!(
+                validate_file_content(html, &config),
+                Err(MediaError::DisallowedContentType(mime)) if mime == "text/html"
+            ));
+        }
     }
 }

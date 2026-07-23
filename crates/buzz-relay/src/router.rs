@@ -35,6 +35,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .media
         .max_image_bytes
         .max(state.config.media.max_video_bytes) as usize;
+    let app_upload_router = Router::new()
+        .route("/app-upload", put(api::media::upload_app))
+        // Widget HTML has its own request cap. Do not inherit the roughly
+        // 100 MiB generic upload limit for this active-content route.
+        .layer(RequestBodyLimitLayer::new(buzz_media::MCP_APP_MAX_BYTES))
+        .with_state(state.clone());
     let media_router = Router::new()
         .route("/upload", put(api::media::upload_blob))
         .route("/media/upload", put(api::media::upload_blob))
@@ -43,7 +49,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api::media::get_blob).head(api::media::head_blob),
         )
         .layer(RequestBodyLimitLayer::new(media_body_limit))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(app_upload_router);
 
     let git_router = api::git::git_router(state.clone());
 

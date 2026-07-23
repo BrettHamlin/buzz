@@ -44,7 +44,7 @@ design, not polish.
 | `@mcp-ui/client` (^7.x) | idosal/mcp-ui | Apache-2.0 | Host renderer: `AppRenderer` + sandbox + postMessage bridge |
 | `@modelcontextprotocol/ext-apps` | official | MIT | Spec types + `AppBridge` (transitive dep of the above) |
 | Config-nudge card pattern | `desktop/src/shared/lib/configNudge.ts` | — | Precedent: signer-authenticated interactive cards in messages |
-| Blossom media | `buzz-media` | — | Content-addressed storage for widget HTML blobs |
+| Blossom media | `buzz-media` | — | Content-addressed storage for widget HTML blobs via the dedicated `/app-upload` door |
 
 [Skybridge](https://github.com/alpic-ai/skybridge) (MIT) is the *authoring*
 framework — used later to build our own widgets (workboard cards, platform
@@ -169,7 +169,12 @@ Integration points outside the folder (kept to one-liners):
   fall back to plaintext content. ACTION results are only accepted from the
   same signer as the anchor.
 - **Content integrity**: widget HTML is content-addressed; the desktop
-  verifies the `blob` sha256 before injecting. Size cap (default 1 MiB).
+  verifies the `blob` sha256 before injecting. `PUT /app-upload` accepts only
+  normalized `Content-Type: text/html`, bounded UTF-8 bodies (1 MiB), and the
+  standard authenticated BUD-02 hash binding. It stores the exact vendor MIME
+  `application/vnd.buzz.mcp-app`; media reads force it to download with
+  `nosniff` and `CSP: default-src 'none'`. Generic `/upload` and
+  `/media/upload` continue to reject HTML.
 - **Iframe sandbox**: mcp-ui defaults
   (`allow-scripts allow-same-origin allow-forms`) are safe *only because* the
   proxy lives on the relay origin, not the app origin. Never point
@@ -201,7 +206,8 @@ buzz app update --instance <uuid> --result <json>   # publishes 30178 (live stat
 buzz app result --action <event-id> --result <json> # publishes 43101 for a 43100
 ```
 
-`app post` uploads the HTML via Blossom, mints the instance uuid, publishes
+`app post` uploads the HTML through the dedicated authenticated
+`PUT /app-upload` Blossom-compatible door, mints the instance uuid, publishes
 the 40009. The agent decides to post a widget the same way it decides to
 post a diff.
 

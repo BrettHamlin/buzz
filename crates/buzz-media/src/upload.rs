@@ -14,7 +14,7 @@ use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
 use crate::validation::{
     looks_like_mp4_iso_bmff, mime_to_ext, validate_content, validate_file_content,
-    validate_video_file,
+    validate_video_file, validate_widget_content,
 };
 
 /// Shared buffered-upload pipeline for the image and generic-file paths.
@@ -273,6 +273,43 @@ pub async fn process_file_upload(
                 duration_secs: None,
             };
             Ok(meta)
+        },
+    )
+    .await
+}
+
+/// Process an authenticated MCP App widget document through the shared CAS
+/// pipeline. The route owns the `text/html` request MIME contract; this path
+/// validates bounded UTF-8 and stores the exact vendor MIME as an attachment.
+pub async fn process_widget_upload(
+    storage: &MediaStorage,
+    config: &MediaConfig,
+    ctx: &TenantContext,
+    auth_event: &nostr::Event,
+    body: Bytes,
+    attribution: Option<UploadAttribution>,
+) -> Result<BlobDescriptor, MediaError> {
+    process_buffered_upload(
+        BufferedUploadInput {
+            storage,
+            config,
+            ctx,
+            auth_event,
+            body,
+            attribution,
+        },
+        |bytes, _| validate_widget_content(bytes),
+        |input| async move {
+            Ok(BlobMeta {
+                dim: String::new(),
+                blurhash: String::new(),
+                thumb_url: String::new(),
+                size: input.body.len() as u64,
+                ext: input.ext,
+                mime_type: input.mime,
+                uploaded_at: input.uploaded_at,
+                duration_secs: None,
+            })
         },
     )
     .await
