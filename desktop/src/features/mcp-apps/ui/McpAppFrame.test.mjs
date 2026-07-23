@@ -97,7 +97,9 @@ function installDomShim() {
     }
 
     contains(node) {
-      return this === node || this.children.some((child) => child.contains(node));
+      return (
+        this === node || this.children.some((child) => child.contains(node))
+      );
     }
   }
 
@@ -138,7 +140,7 @@ function installDomShim() {
 
 installDomShim();
 
-const VERIFIED_D2_HTML = "<main data-verified=\"d2\">forecast</main>";
+const VERIFIED_D2_HTML = '<main data-verified="d2">forecast</main>';
 const anchor = (id = "anchor-1") => ({
   id,
   pubkey: "agent-pubkey",
@@ -211,7 +213,10 @@ test("mounts verified D2 HTML with parsed D1 payload and both host themes", asyn
     assert.deepEqual(props.toolInput, { city: "New York" });
     assert.deepEqual(props.toolResult, { temperature: 72 });
     assert.equal(props.toolName, "weather");
-    assert.equal(props.sandbox.url.href, "https://relay.example.test/app-sandbox/");
+    assert.equal(
+      props.sandbox.url.href,
+      "https://relay.example.test/app-sandbox/",
+    );
     assert.deepEqual(props.sandbox.csp, {
       connectDomains: ["https://relay.example.test"],
     });
@@ -253,7 +258,10 @@ test("contains renderer throws and resets for a replacement anchor", async (t) =
 test("contains AppRenderer onError failures and rejects non-relay sandboxes", async (t) => {
   t.mock.method(console, "error", () => {});
   function ErroringRenderer({ onError }) {
-    React.useEffect(() => onError(new Error("fixture bridge failure")), [onError]);
+    React.useEffect(
+      () => onError(new Error("fixture bridge failure")),
+      [onError],
+    );
     return React.createElement("div", null, "widget before error");
   }
 
