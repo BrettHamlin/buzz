@@ -200,9 +200,9 @@ fn action_addressing(event: &Event) -> Result<ActionAddressing, CliError> {
     parse_uuid(&channel).map_err(|_| {
         CliError::NotFound("referenced MCP app action has an invalid channel tag".into())
     })?;
-    let requester = exactly_one_action_tag(event, "p")?;
-    validate_hex64(&requester).map_err(|_| {
-        CliError::NotFound("referenced MCP app action has an invalid requester tag".into())
+    let action_target = exactly_one_action_tag(event, "p")?;
+    validate_hex64(&action_target).map_err(|_| {
+        CliError::NotFound("referenced MCP app action has an invalid target tag".into())
     })?;
     let instance = exactly_one_action_tag(event, "instance")?;
     parse_uuid(&instance).map_err(|_| {
@@ -215,7 +215,9 @@ fn action_addressing(event: &Event) -> Result<ActionAddressing, CliError> {
 
     Ok(ActionAddressing {
         channel,
-        requester,
+        // The action's `p` tag addresses its agent target. Results instead
+        // address the requester, which is the signer of the action event.
+        requester: event.pubkey.to_hex(),
         instance,
     })
 }
@@ -543,6 +545,8 @@ mod tests {
     #[test]
     fn result_derives_exact_addressing_from_referenced_action() {
         let action = action_event(valid_action_tags());
+        let action_target = "b".repeat(64);
+        assert_ne!(action.pubkey.to_hex(), action_target);
         let result = build_result_event(
             &action.id.to_hex(),
             &action,
@@ -559,7 +563,7 @@ mod tests {
             vec![
                 vec!["h".into(), "550e8400-e29b-41d4-a716-446655440000".into()],
                 vec!["e".into(), action.id.to_hex()],
-                vec!["p".into(), "b".repeat(64)],
+                vec!["p".into(), action.pubkey.to_hex()],
                 vec!["instance".into(), Uuid::nil().to_string()],
             ]
         );

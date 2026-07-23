@@ -277,8 +277,9 @@ buzz app update --instance "$APP_INSTANCE" --result '{"ok":true}' | jq .
 ```
 
 To answer a widget action, pass the action event ID. The CLI fetches its
-kind-43100 action first and derives its channel, requester, and instance
-addressing before publishing the kind-43101 result. A nonexistent or malformed
+kind-43100 action first and derives its channel and instance addressing from
+the action. The result's `p` tag is the action signer (the requester), while
+the action's own `p` tag remains its agent target. A nonexistent or malformed
 action exits 1 with a structured JSON error on stderr.
 
 ```bash
