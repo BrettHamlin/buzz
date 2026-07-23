@@ -245,6 +245,24 @@ processes. Requirements and accepted trades:
   harness relies on, and it is the accepted trade for keeping the harness
   out of the agent's tool traffic (§9.1).
 
+### Runtime resource-read checks (2026-07-23)
+
+Resource-read support means a running agent can use its existing MCP resource
+access to read the exact `ui://` URI reported by a tool it called. Configuring
+an MCP server is not itself a resource-read result. These checks deliberately
+do not add a server, start a harness process, or create a connection.
+
+| Runtime | Resource-read result | Capture viability | Check method and observed result |
+|---|---|---|---|
+| Claude Code 2.1.218 | Supported surface; not exercised against a `ui://` server in this worktree | Eligible when the connected server exposes the resource; the unaided harness smoke remains required | `claude --version` returned `2.1.218 (Claude Code)` and `claude mcp --help` confirmed the installed MCP runtime. Claude Code exposes `ListMcpResources` / `ReadMcpResource`, but this checkout has no configured UI-declaring MCP server to perform a read without adding external state. |
+| Codex CLI 0.144.1 | Available in the current Codex runtime; no `ui://` server was attached to exercise it | Eligible when the current session exposes the called server's resource | `codex --version` returned `codex-cli 0.144.1`; this session exposes the existing `list_mcp_resources` and `read_mcp_resource` operations. No configured MCP App resource was available, so this is capability evidence rather than an end-to-end capture. |
+| Goose | Not available in this environment | Manual fallback only | `command -v goose` failed (`command not found`), so no Goose resource read or capture could be attempted. |
+
+For a runtime without usable resource access, there is no automatic substitute:
+the agent may only use `buzz app post --html <file|->` with HTML it already has
+through its normal authorized tools. It must not add a connection, launch a
+helper, or bypass the sandbox/CSP/signer path to obtain a `ui://` resource.
+
 ## 8. Feature flag
 
 Entry added to `preview-features.json` (root manifest → auto-appears in
