@@ -371,6 +371,29 @@ pub async fn match_event(
     rules: &[SubscriptionRule],
     agent_pubkey_hex: &str,
 ) -> Option<MatchedRule> {
+    // MCP App actions bypass ordinary subscription rules: they are always
+    // addressed to one managed agent and carry their own fixed prompt shape.
+    // Keep parsing and validation in app_actions so this remains a routing
+    // match-site rather than another prompt-construction path.
+    if crate::app_actions::is_app_action(event) {
+        match crate::app_actions::parse(event, agent_pubkey_hex) {
+            Ok(_) => {
+                return Some(MatchedRule {
+                    rule_index: usize::MAX,
+                    prompt_tag: "mcp-app-action".into(),
+                });
+            }
+            Err(error) => {
+                warn!(
+                    action_id = %event.id.to_hex(),
+                    error = %error,
+                    "MCP App action ignored"
+                );
+                return None;
+            }
+        }
+    }
+
     let filter_ctx = FilterContext::from_event(event, channel_id);
 
     for (index, rule) in rules.iter().enumerate() {
@@ -661,6 +684,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(matched.prompt_tag, "mentioned");
+    }
+
+    #[tokio::test]
+    async fn mcp_app_action_requires_targeted_valid_tool_call() {
+        let agent = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let instance = uuid::Uuid::new_v4().to_string();
+        let content = r#"{"method":"tools/call","params":{"name":"weather","arguments":{}}}"#;
+        let valid = EventBuilder::new(
+            Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            content,
+        )
+        .tags([
+            Tag::parse(["p", agent.as_str()]).unwrap(),
+            Tag::parse(["instance", instance.as_str()]).unwrap(),
+        ])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+
+        let matched = match_event(&valid, Uuid::new_v4(), &[], &agent).await;
+        assert_eq!(matched.unwrap().prompt_tag, "mcp-app-action");
+
+        let wrong_target = EventBuilder::new(
+            Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            content,
+        )
+        .tags([
+            Tag::parse(["p", other.as_str()]).unwrap(),
+            Tag::parse(["instance", instance.as_str()]).unwrap(),
+        ])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+        assert!(match_event(&wrong_target, Uuid::new_v4(), &[], &agent)
+            .await
+            .is_none());
+
+        let malformed = EventBuilder::new(
+            Kind::Custom(crate::app_actions::KIND_MCP_APP_ACTION as u16),
+            "not json",
+        )
+        .tags([
+            Tag::parse(["p", agent.as_str()]).unwrap(),
+            Tag::parse(["instance", instance.as_str()]).unwrap(),
+        ])
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+        assert!(match_event(&malformed, Uuid::new_v4(), &[], &agent)
+            .await
+            .is_none());
     }
 
     #[tokio::test]
