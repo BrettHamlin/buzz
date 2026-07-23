@@ -35,6 +35,18 @@ async function withFetch(response, run) {
   }
 }
 
+function hasErrorCode(code) {
+  return (error) =>
+    error instanceof McpAppBlobFetchError && error.code === code;
+}
+
+function setMediaProxyInvoke(invoke) {
+  globalThis.window.__TAURI_INTERNALS__.invoke = (command) => {
+    assert.equal(command, "get_media_proxy_port");
+    return invoke();
+  };
+}
+
 test.beforeEach(() => {
   resetMcpAppBlobCache();
   globalThis.window = {
@@ -111,6 +123,69 @@ test("fetchMcpAppBlob uses its normalized content-address cache across URLs", as
   } finally {
     globalThis.fetch = originalFetch;
     resetMcpAppBlobCache();
+  }
+});
+
+test("fetchMcpAppBlob classifies malformed references as invalid_reference", async () => {
+  const validSha256 = "a".repeat(64);
+  await assert.rejects(
+    fetchMcpAppBlob({ url: MEDIA_URL, expectedSha256: "not-a-sha256" }),
+    hasErrorCode("invalid_reference"),
+  );
+  await assert.rejects(
+    fetchMcpAppBlob({ url: "not a URL", expectedSha256: validSha256 }),
+    hasErrorCode("invalid_reference"),
+  );
+  await assert.rejects(
+    fetchMcpAppBlob({
+      url: "https://relay.example/not-media/widget.html",
+      expectedSha256: validSha256,
+    }),
+    hasErrorCode("invalid_reference"),
+  );
+});
+
+test("fetchMcpAppBlob classifies an unavailable media-proxy port as fetch", async () => {
+  setMediaProxyInvoke(() => Promise.reject(new Error("IPC unavailable")));
+  await assert.rejects(
+    fetchMcpAppBlob({ url: MEDIA_URL, expectedSha256: "a".repeat(64) }),
+    hasErrorCode("fetch"),
+  );
+});
+
+test("fetchMcpAppBlob classifies invalid media-proxy ports as fetch", async () => {
+  for (const port of [0, -1, 54321.5]) {
+    setMediaProxyInvoke(() => Promise.resolve(port));
+    await assert.rejects(
+      fetchMcpAppBlob({ url: MEDIA_URL, expectedSha256: "a".repeat(64) }),
+      hasErrorCode("fetch"),
+    );
+  }
+});
+
+test("fetchMcpAppBlob classifies non-ok HTTP responses as fetch", async () => {
+  for (const status of [404, 500]) {
+    await withFetch(new Response(null, { status }), async () => {
+      await assert.rejects(
+        fetchMcpAppBlob({ url: MEDIA_URL, expectedSha256: "a".repeat(64) }),
+        hasErrorCode("fetch"),
+      );
+    });
+  }
+});
+
+test("fetchMcpAppBlob classifies network errors as fetch", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new TypeError("network unavailable");
+  };
+  try {
+    await assert.rejects(
+      fetchMcpAppBlob({ url: MEDIA_URL, expectedSha256: "a".repeat(64) }),
+      hasErrorCode("fetch"),
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });
 
