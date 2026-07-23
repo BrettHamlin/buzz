@@ -232,11 +232,11 @@ buzz messages delete --event "$REPLY_ID" | jq .
 
 ### 6.4 MCP App Widgets
 
-**Blocked until PAR-220 lands.** The local relay must first accept and retain
+**Blocked until PAR-223 lands.** The local relay must first accept and retain
 kind-40009 app-anchor events. Do not treat this runbook as live verification
 until that dependency is available.
 
-Once PAR-220 is available, upload a small widget and verify the create response
+Once PAR-223 is available, upload a small widget and verify the create response
 includes the generated instance UUID. This uses the `CHANNEL_ID` from §6.1.
 
 ```bash
