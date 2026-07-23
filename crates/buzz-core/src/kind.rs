@@ -182,6 +182,9 @@ pub const KIND_TEAM: u32 = 30176;
 /// since these events are world-readable on the relay.
 pub const KIND_MANAGED_AGENT: u32 = 30177;
 
+/// MCP App state (parameterized replaceable).
+pub const KIND_MCP_APP_STATE: u32 = 30178;
+
 // NIP-56 reporting
 /// NIP-56: Report an event, pubkey, or blob to relay moderators (kind:1984).
 ///
@@ -355,6 +358,8 @@ pub const KIND_STREAM_MESSAGE_SCHEDULED: u32 = 40006;
 pub const KIND_STREAM_REMINDER: u32 = 40007;
 /// A diff/patch message showing file changes (unified diff format).
 pub const KIND_STREAM_MESSAGE_DIFF: u32 = 40008;
+/// A stream message containing an MCP App.
+pub const KIND_STREAM_MESSAGE_MCP_APP: u32 = 40009;
 /// Canvas (shared document) for a channel.
 pub const KIND_CANVAS: u32 = 40100;
 /// System message for channel state changes (join, leave, rename, etc.).
@@ -390,6 +395,10 @@ pub const KIND_JOB_RESULT: u32 = 43004;
 pub const KIND_JOB_CANCEL: u32 = 43005;
 /// An agent job failed with an error.
 pub const KIND_JOB_ERROR: u32 = 43006;
+/// An action invoked by an MCP App.
+pub const KIND_MCP_APP_ACTION: u32 = 43100;
+/// The result of an MCP App action.
+pub const KIND_MCP_APP_ACTION_RESULT: u32 = 43101;
 
 /// Relay-signed notification: the target pubkey was added to a channel.
 /// Stored globally (channel_id = None) with p-tag = target, h-tag = channel UUID.
@@ -510,6 +519,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_PERSONA,
     KIND_TEAM,
     KIND_MANAGED_AGENT,
+    KIND_MCP_APP_STATE,
     KIND_REPORT,
     KIND_PRODUCT_FEEDBACK,
     KIND_NIP29_PUT_USER,
@@ -560,6 +570,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_STREAM_MESSAGE_SCHEDULED,
     KIND_STREAM_REMINDER,
     KIND_STREAM_MESSAGE_DIFF,
+    KIND_STREAM_MESSAGE_MCP_APP,
     KIND_CANVAS,
     KIND_SYSTEM_MESSAGE,
     KIND_CHANNEL_SUMMARY,
@@ -575,6 +586,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_JOB_RESULT,
     KIND_JOB_CANCEL,
     KIND_JOB_ERROR,
+    KIND_MCP_APP_ACTION,
+    KIND_MCP_APP_ACTION_RESULT,
     KIND_MEMBER_ADDED_NOTIFICATION,
     KIND_MEMBER_REMOVED_NOTIFICATION,
     KIND_AGENT_TURN_METRIC,
@@ -708,6 +721,7 @@ const _: () = assert!(is_replaceable(KIND_AGENT_PROFILE)); // 10100 ∈ 10000–
 const _: () = assert!(is_parameterized_replaceable(KIND_PERSONA)); // 30175 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_TEAM)); // 30176 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_MANAGED_AGENT)); // 30177 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_MCP_APP_STATE)); // 30178 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WORKFLOW_DEF)); // 30620 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_EVENT_REMINDER)); // 30300 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_DM_VISIBILITY)); // 30622 ∈ 30000–39999
@@ -728,6 +742,10 @@ const _: () = assert!(
 const _: () = assert!(KIND_AUTH <= u16::MAX as u32);
 const _: () = assert!(KIND_CANVAS <= u16::MAX as u32);
 const _: () = assert!(KIND_HUDDLE_GUIDELINES <= u16::MAX as u32);
+const _: () = assert!(KIND_STREAM_MESSAGE_MCP_APP <= u16::MAX as u32);
+const _: () = assert!(KIND_MCP_APP_STATE <= u16::MAX as u32);
+const _: () = assert!(KIND_MCP_APP_ACTION <= u16::MAX as u32);
+const _: () = assert!(KIND_MCP_APP_ACTION_RESULT <= u16::MAX as u32);
 const _: () = assert!(EPHEMERAL_KIND_MIN < EPHEMERAL_KIND_MAX);
 // Compile-time: KIND_AGENT_TURN_METRIC is a regular stored kind (not ephemeral, not replaceable).
 const _: () = assert!(!is_ephemeral(KIND_AGENT_TURN_METRIC));
@@ -779,6 +797,32 @@ mod tests {
                 !(is_replaceable(kind) && is_parameterized_replaceable(kind)),
                 "kind {kind} is both replaceable and parameterized replaceable"
             );
+        }
+    }
+
+    #[test]
+    fn mcp_app_kinds_round_trip_and_have_expected_classification() {
+        let mcp_app_kinds = [
+            KIND_STREAM_MESSAGE_MCP_APP,
+            KIND_MCP_APP_STATE,
+            KIND_MCP_APP_ACTION,
+            KIND_MCP_APP_ACTION_RESULT,
+        ];
+
+        for kind in mcp_app_kinds {
+            let nostr_kind = nostr::Kind::Custom(kind as u16);
+            assert_eq!(nostr_kind.as_u16() as u32, kind);
+        }
+
+        assert!(is_parameterized_replaceable(KIND_MCP_APP_STATE));
+        for kind in [
+            KIND_STREAM_MESSAGE_MCP_APP,
+            KIND_MCP_APP_ACTION,
+            KIND_MCP_APP_ACTION_RESULT,
+        ] {
+            assert!(!is_ephemeral(kind));
+            assert!(!is_replaceable(kind));
+            assert!(!is_parameterized_replaceable(kind));
         }
     }
 }
