@@ -4,6 +4,7 @@
 //! `#[ignore]` so that `cargo test` does not fail in CI when the relay is not
 //! available.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -13,7 +14,7 @@ use buzz_core::kind::{
 };
 use buzz_test_client::{BuzzTestClient, RelayMessage, TestClientError};
 use nostr::{
-    Alphabet, EventBuilder, Filter, JsonUtil, Keys, Kind, SingleLetterTag, Tag, Timestamp,
+    Alphabet, EventBuilder, Filter, JsonUtil, Keys, Kind, SingleLetterTag, Tag, Timestamp, ToBech32,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -43,6 +44,110 @@ fn relay_server() -> String {
 
 fn sub_id(name: &str) -> String {
     format!("e2e-{name}-{}", uuid::Uuid::new_v4())
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("buzz-test-client lives under the workspace crates directory")
+        .to_path_buf()
+}
+
+/// Resolve the candidate CLI built from this worktree for a subprocess transcript.
+///
+/// The explicit override lets an isolated relay runner point the test at its just-built
+/// candidate. The default is the ordinary workspace debug target, not a system `buzz`
+/// installation, so this test never exercises an unrelated CLI.
+fn buzz_cli_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("BUZZ_CLI_BIN") {
+        return PathBuf::from(path);
+    }
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root().join(path)
+            }
+        })
+        .unwrap_or_else(|| workspace_root().join("target"));
+    target_dir
+        .join("debug")
+        .join(if cfg!(windows) { "buzz.exe" } else { "buzz" })
+}
+
+/// Run the actual candidate CLI with the ephemeral agent identity for this transcript.
+async fn run_buzz_cli(
+    buzz_cli: &Path,
+    relay_http: &str,
+    agent_nsec: &str,
+    args: &[&str],
+) -> std::process::Output {
+    tokio::process::Command::new(buzz_cli)
+        .args(args)
+        .env("BUZZ_RELAY_URL", relay_http)
+        .env("BUZZ_PRIVATE_KEY", agent_nsec)
+        .env_remove("BUZZ_AUTH_TAG")
+        .output()
+        .await
+        .expect("run candidate buzz CLI")
+}
+
+fn accepted_cli_response(output: std::process::Output, operation: &str) -> Value {
+    assert!(
+        output.status.success(),
+        "{operation} failed with status {:?}: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{operation} returned non-JSON output: {error}"));
+    assert_eq!(
+        response["accepted"].as_bool(),
+        Some(true),
+        "{operation} response was not accepted: {response}"
+    );
+    response
+}
+
+fn assert_exact_tag(event: &nostr::Event, name: &str, expected: &str) {
+    let values: Vec<&str> = event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind().to_string() == name)
+        .filter_map(|tag| tag.content())
+        .collect();
+    assert_eq!(
+        values,
+        [expected],
+        "kind:{} must have exactly one {name:?} tag matching the transcript",
+        event.kind
+    );
+}
+
+struct TempWidgetHtml {
+    path: PathBuf,
+}
+
+impl TempWidgetHtml {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("buzz-mcp-app-{}.html", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &path,
+            "<!doctype html><html><body>headless MCP App transcript</body></html>",
+        )
+        .expect("write widget HTML fixture");
+        Self { path }
+    }
+}
+
+impl Drop for TempWidgetHtml {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn blossom_upload_auth(keys: &Keys, sha256: &str, server: Option<&str>) -> String {
@@ -429,6 +534,276 @@ async fn mcp_app_actions_round_trip_e_anchor() {
         .disconnect()
         .await
         .expect("disconnect result author");
+}
+
+/// Full headless MCP App transcript through the candidate `buzz` binary.
+///
+/// Requires a relay plus media store and a candidate binary built from this
+/// worktree (`cargo build -p buzz-cli`). Set `BUZZ_CLI_BIN` to override the
+/// default `<workspace>/target/debug/buzz` path. This test intentionally
+/// remains ignored with the other live relay transcripts; `just test` keeps
+/// its normal Postgres/Redis-only contract.
+#[tokio::test]
+#[ignore]
+async fn mcp_app_cli_full_loop() {
+    let buzz_cli = buzz_cli_binary();
+    assert!(
+        buzz_cli.is_file(),
+        "candidate buzz CLI is missing at {}; build it from this worktree with `cargo build -p buzz-cli` or set BUZZ_CLI_BIN",
+        buzz_cli.display()
+    );
+
+    let url = relay_url();
+    let relay_http = relay_http_url();
+    let requester_keys = Keys::generate();
+    let agent_keys = Keys::generate();
+    let agent_nsec = agent_keys
+        .secret_key()
+        .to_bech32()
+        .expect("encode ephemeral agent nsec");
+    let channel_id = create_test_channel(&requester_keys).await;
+    add_channel_member(&requester_keys, &channel_id, &agent_keys).await;
+
+    // 1. The agent posts the widget using the real candidate CLI. The returned
+    // event id and instance are the anchors for every subsequent event.
+    let html = TempWidgetHtml::new();
+    let html_path = html.path.to_str().expect("temporary HTML path is UTF-8");
+    let post = accepted_cli_response(
+        run_buzz_cli(
+            &buzz_cli,
+            &relay_http,
+            &agent_nsec,
+            &[
+                "app",
+                "post",
+                "--channel",
+                &channel_id,
+                "--tool",
+                "example.echo",
+                "--html",
+                html_path,
+                "--input",
+                r#"{"message":"hello"}"#,
+                "--fallback",
+                "MCP App unavailable",
+            ],
+        )
+        .await,
+        "buzz app post",
+    );
+    let post_id = post["event_id"]
+        .as_str()
+        .expect("post response has event_id")
+        .to_owned();
+    let instance = post["instance"]
+        .as_str()
+        .expect("post response has instance")
+        .to_owned();
+    assert_eq!(post_id.len(), 64, "post event id is a hex event id");
+    uuid::Uuid::parse_str(&instance).expect("post instance is a UUID");
+
+    let mut requester_client = BuzzTestClient::connect(&url, &requester_keys)
+        .await
+        .expect("connect requester");
+    let post_events = query_events(
+        &mut requester_client,
+        Filter::new()
+            .kind(Kind::Custom(KIND_STREAM_MESSAGE_MCP_APP as u16))
+            .custom_tags(
+                SingleLetterTag::lowercase(Alphabet::H),
+                [channel_id.as_str()],
+            ),
+        "mcp-app-cli-post",
+    )
+    .await;
+    let posted = post_events
+        .iter()
+        .find(|event| event.id.to_hex() == post_id)
+        .expect("candidate CLI-posted kind:40009 is queryable");
+    assert_eq!(posted.pubkey, agent_keys.public_key());
+    assert_exact_tag(posted, "h", &channel_id);
+    assert_exact_tag(posted, "instance", &instance);
+
+    // 2. A synthetic desktop action targets the agent but is signed by the
+    // requester. `buzz app result` must use that signer—not the target—as its
+    // result `p` tag.
+    let action = EventBuilder::new(
+        Kind::Custom(KIND_MCP_APP_ACTION as u16),
+        r#"{"method":"tools/call","params":{"name":"example.echo"}}"#,
+    )
+    .tags([
+        Tag::parse(["h", channel_id.as_str()]).expect("action h tag"),
+        Tag::parse(["e", post_id.as_str()]).expect("action e tag"),
+        Tag::parse(["p", agent_keys.public_key().to_hex().as_str()]).expect("action p tag"),
+        Tag::parse(["instance", instance.as_str()]).expect("action instance tag"),
+    ])
+    .sign_with_keys(&requester_keys)
+    .expect("sign synthetic MCP app action");
+    let action_id = action.id.to_hex();
+    let action_ok = requester_client
+        .send_event(action)
+        .await
+        .expect("submit synthetic MCP app action");
+    assert!(
+        action_ok.accepted,
+        "synthetic kind:43100 rejected: {}",
+        action_ok.message
+    );
+
+    // 3. The candidate CLI queries the precise action and emits the matching
+    // result. CLI completion is a relay response; query EOSE below is the only
+    // wait used to observe the stored result.
+    let result = accepted_cli_response(
+        run_buzz_cli(
+            &buzz_cli,
+            &relay_http,
+            &agent_nsec,
+            &[
+                "app",
+                "result",
+                "--action",
+                &action_id,
+                "--result",
+                r#"{"content":[{"type":"text","text":"complete"}]}"#,
+            ],
+        )
+        .await,
+        "buzz app result",
+    );
+    let result_id = result["event_id"]
+        .as_str()
+        .expect("result response has event_id");
+    let result_events = query_events(
+        &mut requester_client,
+        Filter::new()
+            .kind(Kind::Custom(KIND_MCP_APP_ACTION_RESULT as u16))
+            .custom_tags(
+                SingleLetterTag::lowercase(Alphabet::E),
+                [action_id.as_str()],
+            ),
+        "mcp-app-cli-result",
+    )
+    .await;
+    assert_eq!(
+        result_events.len(),
+        1,
+        "one CLI-generated result is stored for this synthetic action"
+    );
+    let stored_result = &result_events[0];
+    assert_eq!(stored_result.id.to_hex(), result_id);
+    assert_eq!(stored_result.pubkey, agent_keys.public_key());
+    assert_exact_tag(stored_result, "h", &channel_id);
+    assert_exact_tag(stored_result, "e", &action_id);
+    assert_exact_tag(stored_result, "p", &requester_keys.public_key().to_hex());
+    assert_exact_tag(stored_result, "instance", &instance);
+
+    // 4. Two CLI state writes occupy the same parameterized-replaceable slot.
+    // Query EOSE proves latest-only state without a timing delay or polling.
+    let first_state = r#"{"toolResult":{"value":1}}"#;
+    let second_state = r#"{"toolResult":{"value":2}}"#;
+    let first_update = accepted_cli_response(
+        run_buzz_cli(
+            &buzz_cli,
+            &relay_http,
+            &agent_nsec,
+            &[
+                "app",
+                "update",
+                "--instance",
+                &instance,
+                "--result",
+                first_state,
+            ],
+        )
+        .await,
+        "first buzz app update",
+    );
+    let first_update_id = first_update["event_id"]
+        .as_str()
+        .expect("first update response has event_id")
+        .to_owned();
+    let first_state_events = query_events(
+        &mut requester_client,
+        Filter::new()
+            .kind(Kind::Custom(KIND_MCP_APP_STATE as u16))
+            .author(agent_keys.public_key())
+            .custom_tags(SingleLetterTag::lowercase(Alphabet::D), [instance.as_str()]),
+        "mcp-app-cli-first-state",
+    )
+    .await;
+    assert_eq!(
+        first_state_events.len(),
+        1,
+        "the first CLI update creates its parameterized-replaceable state slot"
+    );
+    assert_eq!(first_state_events[0].id.to_hex(), first_update_id);
+    let first_state_created_at = first_state_events[0].created_at;
+    let second_update = accepted_cli_response(
+        run_buzz_cli(
+            &buzz_cli,
+            &relay_http,
+            &agent_nsec,
+            &[
+                "app",
+                "update",
+                "--instance",
+                &instance,
+                "--result",
+                second_state,
+            ],
+        )
+        .await,
+        "second buzz app update",
+    );
+    let second_update_id = second_update["event_id"]
+        .as_str()
+        .expect("second update response has event_id");
+    let state_events = query_events(
+        &mut requester_client,
+        Filter::new()
+            .kind(Kind::Custom(KIND_MCP_APP_STATE as u16))
+            .author(agent_keys.public_key())
+            .custom_tags(SingleLetterTag::lowercase(Alphabet::D), [instance.as_str()]),
+        "mcp-app-cli-state",
+    )
+    .await;
+    assert_eq!(
+        state_events.len(),
+        1,
+        "two CLI updates leave one latest kind:30178 state event"
+    );
+    let state = &state_events[0];
+    let expected_state_id = if state.created_at > first_state_created_at {
+        second_update_id
+    } else if state.created_at == first_state_created_at {
+        // NIP-16/33's same-second tiebreaker is the lexicographically lowest
+        // event id. The CLI cannot override created_at, so this avoids a
+        // timing-dependent expectation while still proving replacement.
+        std::cmp::min(first_update_id.as_str(), second_update_id)
+    } else {
+        panic!("a later update cannot make the live state timestamp older")
+    };
+    assert_eq!(state.id.to_hex(), expected_state_id);
+    assert_exact_tag(state, "d", &instance);
+    let expected_state = if expected_state_id == first_update_id {
+        first_state
+    } else {
+        second_state
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&state.content).expect("state content is JSON"),
+        serde_json::from_str::<Value>(expected_state).expect("expected state is JSON"),
+        "only the canonical latest CLI update remains in the state slot"
+    );
+    eprintln!(
+        "MCP App CLI transcript: post={post_id} action={action_id} result={result_id} instance={instance} state={}",
+        state.id
+    );
+
+    requester_client
+        .disconnect()
+        .await
+        .expect("disconnect requester");
 }
 
 /// Unauthenticated WebSocket clients cannot submit any MCP App event kind.
