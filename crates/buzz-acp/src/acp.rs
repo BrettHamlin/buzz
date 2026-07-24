@@ -851,6 +851,11 @@ impl AcpClient {
         self.mcp_app_capture.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn observe_mcp_app_update_for_test(&mut self, update: &serde_json::Value) {
+        self.mcp_app_capture.observe_update(update);
+    }
+
     /// Returns `true` if no steer receiver is currently installed.
     ///
     /// Test-only: used by `pool` tests to assert the post-return invariant
