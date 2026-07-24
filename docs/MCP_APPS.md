@@ -234,16 +234,46 @@ teaches: *when a tool you called declares an interactive UI
 (`_meta.ui.resourceUri`), read its `ui://` template through your MCP
 resource access and post it with `buzz app post`, passing the tool's input
 and result.* No interception, no side-channel connections, no new
-processes. Requirements and accepted trades:
+processes. This is runtime-agnostic: it applies only when the agent itself
+receives the structured URI and can read that exact resource through its
+already-connected MCP server. Requirements and accepted trades:
 
-- The agent runtime must support MCP resource reads (Claude Code does —
-  `ListMcpResources`/`ReadMcpResource`; verify Codex and Goose during
-  implementation). Runtimes without resource access still have the full
-  manual path (`--html` from any file the agent can produce).
+- The agent must have both structured `_meta.ui.resourceUri` visibility and
+  MCP resource reads. An ACP adapter's log or `rawOutput` field is not proof
+  that the agent can see either capability. Runtimes without both have only
+  the manual path (`--html` from any file the agent can produce).
 - Capture is prompt-driven, therefore probabilistic, not guaranteed. This
   is the same reliability class as every other base-prompt behavior the
   harness relies on, and it is the accepted trade for keeping the harness
   out of the agent's tool traffic (§9.1).
+
+### Runtime capture checks (2026-07-23)
+
+Automatic capture requires two agent-facing capabilities: the tool result must
+preserve the exact structured `ui://` URI, and the same runtime must expose an
+existing read for that resource. Configuring an MCP server, observing an ACP
+tool-call log, or seeing a CLI's unrelated global resource tool is not enough.
+The initial capability audit did not add a server, start a harness process,
+create a connection, or require a provider credential. The Codex row below
+adds the subsequent bounded autonomous smoke using the harness's existing MCP
+handoff.
+
+| Runtime | Structured URI and resource-read result | Autonomous capture viability | Check method and observed result |
+|---|---|---|---|
+| Claude Code via `claude-agent-acp` | Unverified for the agent; not available through the ACP report | The runtime is not required for this feature and is not an accepted smoke choice yet | Adapter source evidence in §9.1 shows tool results become text/image ACP blocks and strip `_meta`; the local `claude` binary reported `2.1.218`, but `claude-agent-acp` was not installed and no UI-declaring server was configured. The adapter's reporting behavior cannot establish what the native agent exposes to its model. |
+| Codex via `@agentclientprotocol/codex-acp` 1.1.7 | Verified | Verified autonomous capture runtime | Bounded smoke used the existing Codex/ChatGPT login with `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` explicitly unset and simple mode disabled. On a user turn that asked only for `get_weather`, the agent called `mcp__ui_mcp_server__get_weather`, received `_meta.ui.resourceUri = ui://par233/weather-widget.html`, listed and read that exact resource, then autonomously ran `buzz app post`. It posted kind-40009 `a80faed3e5d5c91910ebbfec4bc06cba67342f61a6d053f622bcea40e6f25733` (instance `7c5b140f-0222-47b3-9142-67213b46dab3`); the fixture and fetched blob both hash to `46c3fc9426a05a4aaa33d26bfd5e7818d0eb18db542e20a7666c9eeaf31c37d8`. Bounded transcript: `/private/tmp/par233-smoke/runtime-agnostic-transcript.md`. |
+| Goose | Unavailable | Manual fallback only | `command -v goose` failed (`command not found`), so no Goose resource read or capture could be attempted. |
+| Built-in `buzz-agent` | Not supported | Manual fallback only | `McpRegistry` converts MCP results to text/image `ToolResultContent`; `RawContent::ResourceLink` becomes text and `RawContent::Resource` is elided, while tool-result `_meta` is not retained. It exposes no MCP `resources/read` operation. |
+
+For a runtime without usable resource access, there is no automatic substitute:
+the agent may only use `buzz app post --html <file|->` with HTML it already has
+through its normal authorized tools. It must not add a connection, launch a
+helper, or bypass the sandbox/CSP/signer path to obtain a `ui://` resource.
+
+**Empirical autonomous smoke:** the Codex ACP run above proves the base-prompt
+path without a widget-specific user instruction, a scripted CLI-only post, or
+Claude Code/Anthropic credentials. Other runtimes remain manual-fallback only
+unless they independently demonstrate both agent-facing capabilities.
 
 ## 8. Feature flag
 
