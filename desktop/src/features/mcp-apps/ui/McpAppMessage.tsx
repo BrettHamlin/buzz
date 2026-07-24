@@ -5,6 +5,7 @@ import {
   type McpAppAnchor,
 } from "@/features/mcp-apps/lib/appEvents";
 import { fetchMcpAppBlob } from "@/features/mcp-apps/lib/blobFetch";
+import { useMcpAppLiveState } from "@/features/mcp-apps/lib/liveState";
 import { getRelayWsUrl } from "@/shared/api/tauri";
 import { getFeature } from "@/shared/features/manifest";
 import { useFeatureEnabled } from "@/shared/features/useFeatureEnabled";
@@ -131,6 +132,7 @@ export function McpAppMessage({
     [featureEnabled, isKnownAgentPubkey, message],
   );
   const widget = useVerifiedWidget(anchor);
+  const liveResult = useMcpAppLiveState(anchor);
 
   if (!anchor || !widget) {
     return <Markdown className="max-w-full text-sm" content={message.body} />;
@@ -140,6 +142,7 @@ export function McpAppMessage({
     <McpAppFrame
       anchor={anchor}
       html={widget.html}
+      liveResult={liveResult}
       relayUrl={widget.relayUrl}
     />
   );
