@@ -21,6 +21,7 @@ const AppRenderer = React.lazy(async () => {
 });
 
 const RENDERER_FAILURE_TEXT = "MCP App unavailable.";
+const MCP_APP_HOST_CAPABILITIES: Record<string, never> = {};
 
 export type McpAppFrameProps = {
   /** HTML verified by fetchMcpAppBlob before it reaches the app renderer. */
@@ -245,7 +246,7 @@ export function McpAppFrameRenderer({
         <React.Suspense fallback={<McpAppFrameFallback />}>
           <Renderer
             html={html}
-            hostCapabilities={{}}
+            hostCapabilities={MCP_APP_HOST_CAPABILITIES}
             hostContext={{ theme: isDark ? "dark" : "light" }}
             onCallTool={async (params) =>
               actionResultValue(
