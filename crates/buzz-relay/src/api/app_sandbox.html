@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>MCP App sandbox proxy</title>
+    <style>
+      html, body, iframe { border: 0; height: 100%; margin: 0; padding: 0; width: 100%; }
+      iframe { display: block; }
+    </style>
+  </head>
+  <body>
+    <script>
+      (() => {
+        "use strict";
+
+        const host = window.parent;
+        let viewFrame;
+        let viewReady = false;
+        const pendingHostMessages = [];
+
+        function isMessage(value) {
+          return value !== null && typeof value === "object" && !Array.isArray(value);
+        }
+
+        function isSandboxMethod(message) {
+          return typeof message.method === "string" && message.method.startsWith("ui/notifications/sandbox-");
+        }
+
+        function postToHost(message) {
+          host.postMessage(message, "*");
+        }
+
+        function postToView(message) {
+          if (viewReady && viewFrame && viewFrame.contentWindow) {
+            viewFrame.contentWindow.postMessage(message, "*");
+          } else {
+            pendingHostMessages.push(message);
+          }
+        }
+
+        function loadView(params) {
+          if (!isMessage(params) || typeof params.html !== "string") {
+            return;
+          }
+
+          viewReady = false;
+          const frame = document.createElement("iframe");
+          frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+          frame.addEventListener("load", () => {
+            viewReady = true;
+            while (pendingHostMessages.length > 0 && frame.contentWindow) {
+              frame.contentWindow.postMessage(pendingHostMessages.shift(), "*");
+            }
+          });
+          frame.srcdoc = params.html;
+          if (viewFrame) {
+            viewFrame.remove();
+          }
+          viewFrame = frame;
+          document.body.append(frame);
+        }
+
+        window.addEventListener("message", (event) => {
+          if (!isMessage(event.data)) {
+            return;
+          }
+
+          if (event.source === host) {
+            if (event.data.method === "ui/notifications/sandbox-resource-ready") {
+              loadView(event.data.params);
+            } else if (!isSandboxMethod(event.data)) {
+              postToView(event.data);
+            }
+            return;
+          }
+
+          if (viewFrame && event.source === viewFrame.contentWindow && !isSandboxMethod(event.data)) {
+            postToHost(event.data);
+          }
+        });
+
+        postToHost({
+          jsonrpc: "2.0",
+          method: "ui/notifications/sandbox-proxy-ready",
+          params: {}
+        });
+      })();
+    </script>
+  </body>
+</html>

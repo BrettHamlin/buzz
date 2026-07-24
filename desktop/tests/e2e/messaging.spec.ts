@@ -646,25 +646,77 @@ test("shows your avatar on your own message when profile avatar is set", async (
   page,
 }) => {
   const message = `Avatar message ${Date.now()}`;
-  const avatarUrl =
-    'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"%3E%3Crect width="16" height="16" rx="4" fill="%2300a36c"/%3E%3C/svg%3E';
 
   await page.goto("/");
+  const avatarUrl = await page.evaluate(
+    () => new URL("/app-icon@2x.png", window.location.href).href,
+  );
   await openSettings(page, "profile");
   await page.getByTestId("profile-avatar-edit").click();
+  await expect
+    .poll(() =>
+      page
+        .getByTestId("profile-avatar-editor-shell")
+        .evaluate((element) => !element.hasAttribute("inert")),
+    )
+    .toBe(true);
   await page.getByTestId("profile-avatar-url").fill(avatarUrl);
+  await page.getByTestId("profile-avatar-url").press("Enter");
   await page.getByTestId("profile-avatar-done").click();
+  await expect(page.getByTestId("profile-avatar-editor-shell")).toHaveCount(0);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as Window & { __BUZZ_E2E_COMMANDS__?: string[] })
+            .__BUZZ_E2E_COMMANDS__ ?? [],
+      ),
+    )
+    .toContain("update_profile");
   await page.getByTestId("settings-back-to-app").click();
 
   await page.getByTestId("channel-general").click();
   await expect(page.getByTestId("chat-title")).toHaveText("general");
 
+  // Message rows intentionally suppress the avatar for consecutive messages
+  // from the same author. Insert a Bob event immediately before the self
+  // message so this assertion exercises the rendered-avatar branch.
+  const boundaryMessage = `Avatar boundary ${Date.now()}`;
+  const boundaryCreatedAt = Math.floor(Date.now() / 1000);
+  await page.waitForFunction(
+    () => typeof window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__ === "function",
+  );
+  await page.evaluate(
+    ({ content, createdAt, pubkey }) =>
+      window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
+        channelName: "general",
+        content,
+        createdAt,
+        pubkey,
+      }),
+    {
+      content: boundaryMessage,
+      createdAt: boundaryCreatedAt,
+      pubkey: TEST_IDENTITIES.bob.pubkey,
+    },
+  );
+  const boundaryRow = page
+    .getByTestId("message-row")
+    .filter({ hasText: boundaryMessage });
+  await expect(boundaryRow).toHaveCount(1);
+  await page.waitForFunction(
+    (createdAt) => Math.floor(Date.now() / 1000) > createdAt,
+    boundaryCreatedAt,
+  );
+
   await page.getByTestId("message-input").fill(message);
   await page.getByTestId("send-message").click();
 
-  const lastMessage = page.getByTestId("message-row").last();
-  await expect(lastMessage).toContainText(message);
-  await expect(lastMessage.getByTestId("message-avatar-image")).toHaveAttribute(
+  const selfMessage = page
+    .getByTestId("message-row")
+    .filter({ hasText: message });
+  await expect(selfMessage).toContainText(message);
+  await expect(selfMessage.getByTestId("message-avatar-image")).toHaveAttribute(
     "src",
     avatarUrl,
   );
