@@ -21,6 +21,8 @@
 //   --viewport <WxH>           Viewport dimensions (default: 1280x720)
 //   --outdir <path>            Output directory (default: test-results/screenshots)
 //   --messages <path>          JSON file with messages to inject before capture
+//   --relay-ws-url <url>        Mock relay URL (default: ws://localhost:3000)
+//   --wait-for-frame-text <s>   Require text in any frame before capture
 //   --update-ready             Mock an available update so the sidebar update card renders
 
 import { parseArgs } from "node:util";
@@ -42,6 +44,8 @@ const { values: args } = parseArgs({
     outdir: { type: "string", default: "test-results/screenshots" },
     messages: { type: "string" },
     "local-storage": { type: "string", multiple: true, default: [] },
+    "relay-ws-url": { type: "string", default: "ws://localhost:3000" },
+    "wait-for-frame-text": { type: "string" },
     "update-ready": { type: "boolean", default: false },
   },
   strict: true,
@@ -64,6 +68,13 @@ const rightClick = args["right-click"];
 const [vpWidth, vpHeight] = args.viewport.split("x").map(Number);
 const waitMs = Number(args.wait);
 const outdir = resolve(args.outdir);
+const relayWsUrl = args["relay-ws-url"];
+const relayUrl = new URL(relayWsUrl);
+if (relayUrl.protocol !== "ws:" && relayUrl.protocol !== "wss:") {
+  bail(`--relay-ws-url must use ws:// or wss://, received "${relayWsUrl}"`);
+}
+const relayHttpUrl = new URL(relayUrl);
+relayHttpUrl.protocol = relayUrl.protocol === "wss:" ? "https:" : "http:";
 
 if (!existsSync(outdir)) {
   mkdirSync(outdir, { recursive: true });
@@ -82,6 +93,7 @@ function bail(msg) {
 const BASE_URL = "http://127.0.0.1:4173";
 const DEFAULT_MOCK_PUBKEY = "deadbeef".repeat(8);
 const ONBOARDING_PREFIX = "buzz-onboarding-complete.v1:";
+const FRAME_TEXT_TIMEOUT_MS = 10_000;
 
 const TEST_PUBKEYS = [
   DEFAULT_MOCK_PUBKEY,
@@ -106,18 +118,43 @@ const page = await browser.newPage({
   viewport: { width: vpWidth, height: vpHeight },
 });
 
+async function waitForFrameText(text) {
+  const deadline = Date.now() + FRAME_TEXT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    for (const frame of page.frames()) {
+      try {
+        const body = await frame.locator("body").innerText({ timeout: 250 });
+        if (body.includes(text)) return;
+      } catch {
+        // Frames may detach while the sandbox swaps in the verified srcdoc.
+      }
+    }
+    await page.waitForTimeout(100);
+  }
+
+  bail(
+    `Timed out after ${FRAME_TEXT_TIMEOUT_MS}ms waiting for frame text "${text}"`,
+  );
+}
+
 // Seed default community (mirrors seedDefaultCommunity in bridge.ts)
-await page.addInitScript(() => {
-  const communityId = "e2e-default-community";
-  const community = {
-    id: communityId,
-    name: "E2E Test",
-    relayUrl: "ws://localhost:3000",
-    addedAt: new Date().toISOString(),
-  };
-  window.localStorage.setItem("buzz-communities", JSON.stringify([community]));
-  window.localStorage.setItem("buzz-active-community-id", communityId);
-});
+await page.addInitScript(
+  ({ relayWsUrl }) => {
+    const communityId = "e2e-default-community";
+    const community = {
+      id: communityId,
+      name: "E2E Test",
+      relayUrl: relayWsUrl,
+      addedAt: new Date().toISOString(),
+    };
+    window.localStorage.setItem(
+      "buzz-communities",
+      JSON.stringify([community]),
+    );
+    window.localStorage.setItem("buzz-active-community-id", communityId);
+  },
+  { relayWsUrl },
+);
 
 // Seed onboarding completion for all known identities
 await page.addInitScript(
@@ -141,7 +178,7 @@ if (localStorageSeeds.length > 0) {
 
 // Install E2E mock bridge config + MockNotification (mirrors installBridge in bridge.ts)
 await page.addInitScript(
-  ({ updateReady }) => {
+  ({ relayHttpUrl, relayWsUrl, updateReady }) => {
     class MockNotification extends EventTarget {
       static permission = "granted";
       static async requestPermission() {
@@ -165,11 +202,17 @@ await page.addInitScript(
 
     window.__BUZZ_E2E__ = {
       mode: "mock",
+      relayHttpUrl,
+      relayWsUrl,
       ...(updateReady ? { mock: { updateAvailable: true } } : {}),
     };
     window.__BUZZ_E2E_APP_BADGE_COUNT__ = 0;
   },
-  { updateReady: args["update-ready"] },
+  {
+    relayHttpUrl: relayHttpUrl.href,
+    relayWsUrl: relayUrl.href,
+    updateReady: args["update-ready"],
+  },
 );
 
 try {
@@ -221,15 +264,28 @@ try {
     await page.click(`[data-testid="channel-${viewChannel}"]`);
 
     for (const ch of targetChannels) {
-      await page.waitForFunction(
-        (name) =>
-          window.__BUZZ_E2E_HAS_MOCK_LIVE_SUBSCRIPTION__?.({
-            channelName: name,
-          }) ?? false,
-        ch,
-        { timeout: 10000 },
+      const kinds = new Set(
+        messages
+          .filter((message) => message.channelName === ch)
+          .map((message) => message.kind ?? 9),
       );
+      for (const kind of kinds) {
+        await page.waitForFunction(
+          ({ channelName, kind }) =>
+            window.__BUZZ_E2E_HAS_MOCK_LIVE_SUBSCRIPTION__?.({
+              channelName,
+              kind,
+            }) ?? false,
+          { channelName: ch, kind },
+          { timeout: 10000 },
+        );
+      }
     }
+
+    // The live subscription triggers an immediate newest-window refresh.
+    // Let the mock refresh settle before injection so it cannot overwrite a
+    // just-emitted event with its pre-injection history snapshot.
+    await page.waitForTimeout(1000);
 
     for (const msg of messages) {
       await page.evaluate(
@@ -256,6 +312,10 @@ try {
     const url = args.route === "/" ? BASE_URL : `${BASE_URL}/#${args.route}`;
     await page.goto(url);
     await page.waitForTimeout(waitMs);
+  }
+
+  if (args["wait-for-frame-text"]) {
+    await waitForFrameText(args["wait-for-frame-text"]);
   }
 
   if (args.hover) {
