@@ -275,6 +275,46 @@ path without a widget-specific user instruction, a scripted CLI-only post, or
 Claude Code/Anthropic credentials. Other runtimes remain manual-fallback only
 unless they independently demonstrate both agent-facing capabilities.
 
+### E3 local acceptance evidence contract
+
+The phase-4 exit run is a browser-and-harness acceptance test, not a CLI
+smoke. It is runtime-agnostic: an eligible supported ACP runtime is one that
+already has an **unmodified stock MCP Apps example server** attached and makes
+both the tool's structured `_meta.ui.resourceUri` and an exact read of that
+`ui://` resource available to the agent. The runtime/server attachment belongs
+to the runtime's own configuration; `buzz-acp` must only manage the existing
+agent turn and must never create, proxy, or open an MCP connection.
+
+The acceptance transcript must establish, in causal order:
+
+1. a natural-language user request causes the agent to call the stock MCP
+   tool;
+2. the agent observes the declared structured resource URI and reads that
+   exact resource through its pre-existing connection;
+3. without a widget-specific user instruction or script, the agent uses
+   `buzz app post` and a relay query confirms its kind-40009 anchor;
+4. the real local desktop renders that anchor, a user click emits kind-43100,
+   and the harness routes it to a fresh agent turn;
+5. that turn calls the same attached tool and publishes `buzz app result`,
+   producing the matching kind-43101 and visibly resolving the widget; and
+6. a later agent `buzz app update` produces kind-30178 for the same instance
+   and visibly re-renders the already-open widget.
+
+Capture the bounded, redacted transcript; event queries for 40009, 43100,
+43101, and 30178; and four hash-distinct real-desktop screenshots (anchor,
+pending, resolved, and live state) under `test-results/mcp-apps-e3/`. This
+directory is intentionally local and untracked. The evidence record names the
+stock server/runtime/adapter versions, channel and instance IDs, event IDs,
+widget blob SHA-256, screenshot SHA-256 values, and command outcomes. It must
+also state that simple mode and provider credentials were not used.
+
+The existing desktop mock-bridge tests remain valuable regression coverage,
+but they cannot replace the E3 screenshot evidence. Likewise, a hand-authored
+HTML file, manual `buzz app post`, synthetic action, direct CLI result, or
+runtime that cannot read the exact resource is not an E3 pass. Such a runtime
+uses the manual fallback only. A discovered product failure is filed as a new
+WorkBoard issue; it is not patched during the acceptance run.
+
 ## 8. Feature flag
 
 Entry added to `preview-features.json` (root manifest → auto-appears in

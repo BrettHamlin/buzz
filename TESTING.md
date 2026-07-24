@@ -260,6 +260,129 @@ buzz messages get --channel "$CHANNEL" --limit 5 | jq '.[] | {pubkey, content}'
 Replies are kind:9 in the same channel; `buzz messages thread --channel <id>
 --event <event_id>` fetches the reply chain for a specific mention.
 
+### MCP Apps E3: stock-server, browser, and harness acceptance
+
+This is the manual acceptance run for the experimental MCP Apps surface. It is
+deliberately **runtime-agnostic**: choose a supported ACP runtime only after it
+has already been configured with an **unmodified** MCP Apps example server and
+can both (a) expose a tool result's structured `_meta.ui.resourceUri` to the
+agent and (b) read that exact `ui://` resource through its existing MCP
+connection. The harness must not launch, proxy, configure, or otherwise open
+an MCP connection. Do not turn on a runtime's simple mode and do not provide
+provider credentials merely to run this check.
+
+The stock server and its runtime configuration are test inputs, not Buzz
+changes. For example, a driver may start a supported runtime with an
+unmodified `@modelcontextprotocol/server-basic-react` release already attached
+to the runtime. Record the exact package/version, runtime/adapter version, and
+the command or config location which attached it. The run is invalid if the
+widget HTML was hand-written, copied into a file by the driver, or posted by a
+script instead of being read and posted by the agent.
+
+Use a fresh disposable local relay and a fresh channel. Keep the whole run
+local; never reuse a developer relay, existing agent identity, or a production
+channel. The commands below use `3030` as an example isolated port; substitute
+the disposable stack's ports and the already-built binaries as needed.
+
+```bash
+# Terminal A — disposable relay (with its own Postgres/Redis stack).
+export BUZZ_BIND_ADDR=127.0.0.1:3030
+export BUZZ_HEALTH_PORT=8088
+export BUZZ_METRICS_PORT=9202
+export RELAY_URL=ws://127.0.0.1:3030
+buzz-relay
+
+# Terminal B — sender identity and fresh channel. Keep the generated secrets
+# in the terminal only; do not put them in the transcript or screenshots.
+export PATH="$PWD/target/release:$PATH"
+export BUZZ_RELAY_URL=http://127.0.0.1:3030
+SENDER_GEN=$(buzz-admin generate-key)
+export SENDER_SK=$(echo "$SENDER_GEN" | awk '/Secret key:/ {print $3}')
+SENDER_PUB=$(echo "$SENDER_GEN" | awk '/Public key:/ {print $3}')
+export BUZZ_PRIVATE_KEY="$SENDER_SK"
+CHANNEL=$(buzz channels create --name "mcp-app-e3-$RANDOM" --type stream --visibility open | jq -r .channel_id)
+
+# Terminal C — fresh harness identity. The selected ACP runtime is already
+# configured with the stock server; buzz-acp only manages the agent turn.
+AGENT_GEN=$(buzz-admin generate-key)
+AGENT_SK=$(echo "$AGENT_GEN" | awk '/Secret key:/ {print $3}')
+AGENT_PUB=$(echo "$AGENT_GEN" | awk '/Public key:/ {print $3}')
+export BUZZ_PRIVATE_KEY="$SENDER_SK"
+buzz channels add-member --channel "$CHANNEL" --pubkey "$AGENT_PUB" --role member
+export BUZZ_PRIVATE_KEY="$AGENT_SK"
+export BUZZ_RELAY_URL=ws://127.0.0.1:3030
+export BUZZ_ACP_RESPOND_TO=anyone
+unset OPENAI_API_KEY ANTHROPIC_API_KEY
+# Set only the chosen supported ACP adapter command/arguments. In particular,
+# leave BUZZ_ACP_MCP_COMMAND unset: the harness must not open a connection.
+buzz-acp
+```
+
+From Terminal B, send one natural-language request that causes the stock tool
+to run, but does **not** tell the agent to use `buzz app post`, read a resource,
+or write widget HTML. The base prompt should cause the agent to call the tool,
+observe the declared `ui://` resource, read the exact resource, and autonomously
+post it. Preserve a bounded, redacted harness/agent transcript that shows those
+four facts in order. It is not enough to inspect adapter logs: the transcript
+must show that the agent itself invoked the resource read and `buzz app post`.
+
+```bash
+export BUZZ_PRIVATE_KEY="$SENDER_SK"
+buzz messages send --channel "$CHANNEL" --content "Show the current weather in New York."
+
+# Record the agent-authored anchor from the relay, not from CLI stdout alone.
+mkdir -p test-results/mcp-apps-e3
+buzz messages get --channel "$CHANNEL" --kinds 40009 --limit 20 > test-results/mcp-apps-e3/anchor-events.json
+```
+
+Open the **real local Buzz desktop surface** for that relay, enable the MCP
+Apps preview flag, and navigate to the fresh channel. Capture all screenshots
+under `test-results/mcp-apps-e3/`; they are evidence artifacts and stay
+untracked. Do not use the mock-bridge/Playwright fixture as the E3 UI proof.
+The required visible stages are:
+
+1. `01-anchor-rendered.png`: the agent's kind-40009 anchor rendered as the
+   stock widget. Save its event ID, instance ID, blob SHA-256, and screenshot
+   SHA-256 in `evidence.md`.
+2. `02-action-pending.png`: click a real control in that widget. Query and
+   save the resulting kind-43100 event; the widget must visibly show its
+   pending state.
+3. `03-action-resolved.png`: the harness must route the 43100 into a new
+   agent turn, the agent must call the same already-attached MCP tool, and the
+   agent must publish `buzz app result`. Query and save the matching kind-43101
+   event and capture the resolved widget. The transcript must identify the
+   turn and tool call.
+4. `04-live-state.png`: cause a later agent `buzz app update` for the original
+   instance and wait for its kind-30178 event. The already-open widget must
+   visibly re-render without a reload or another click.
+
+Hash all four images and prove that they are pairwise distinct. Keep the event
+queries, redacted bounded transcript, image hashes, runtime/server versions,
+and exact command outcomes in `test-results/mcp-apps-e3/evidence.md`. A useful
+local-only evidence layout is:
+
+```text
+test-results/mcp-apps-e3/
+  transcript.md
+  anchor-events.json
+  action-43100.json
+  result-43101.json
+  state-30178.json
+  01-anchor-rendered.png
+  02-action-pending.png
+  03-action-resolved.png
+  04-live-state.png
+  evidence.md
+```
+
+The run passes only when all relay event IDs and the visible browser stages
+agree. A manual `buzz app post`, a synthetic 43100, a direct `buzz app result`,
+or a CLI-only proof is useful diagnostics but fails E3. If the selected runtime
+cannot expose both the structured URI and exact resource read to its agent,
+record that as unsupported for automatic capture; do not add a proxy or patch
+the harness to compensate. Report product defects as a new WorkBoard issue
+instead of patching them in the acceptance run.
+
 ---
 
 ## Configuration reference
