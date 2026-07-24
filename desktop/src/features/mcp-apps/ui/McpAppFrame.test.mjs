@@ -160,7 +160,12 @@ const anchor = (id = "anchor-1") => ({
   fallback: "MCP App unavailable.",
 });
 
-async function mount({ anchorValue = anchor(), isDark = false, renderer }) {
+async function mount({
+  anchorValue = anchor(),
+  interactionDependencies,
+  isDark = false,
+  renderer,
+}) {
   const container = document.createElement("div");
   const root = createRoot(container);
 
@@ -170,6 +175,7 @@ async function mount({ anchorValue = anchor(), isDark = false, renderer }) {
         React.createElement(McpAppFrameRenderer, {
           anchor: anchorValue,
           html: VERIFIED_D2_HTML,
+          interactionDependencies,
           isDark,
           relayUrl: "wss://relay.example.test/community",
           renderer,
@@ -192,10 +198,8 @@ async function mount({ anchorValue = anchor(), isDark = false, renderer }) {
   };
 }
 
-test("mounts verified D2 HTML with parsed D1 payload and both host themes", async (t) => {
+test("mounts verified D2 HTML with parsed D1 payload and both host themes", async () => {
   const captures = [];
-  const logs = [];
-  t.mock.method(console, "info", (...args) => logs.push(args));
 
   function CapturingRenderer(props) {
     captures.push(props);
@@ -222,10 +226,18 @@ test("mounts verified D2 HTML with parsed D1 payload and both host themes", asyn
     });
   }
 
-  await captures[0].onOpenLink({ url: "https://hostile.example.test/secret" });
-  assert.deepEqual(logs, [["[McpAppFrame] Ignored MCP App link request"]]);
+  let pendingLink;
+  await act(async () => {
+    pendingLink = captures[0].onOpenLink({
+      url: "https://hostile.example.test/secret",
+    });
+    await Promise.resolve();
+  });
+  assert.match(light.container.textContent, /Open external link/);
+  assert.match(light.container.textContent, /hostile\.example\.test\/secret/);
 
   await light.unmount();
+  await pendingLink;
   await dark.unmount();
 });
 
@@ -252,6 +264,80 @@ test("contains renderer throws and resets for a replacement anchor", async (t) =
   assert.equal(captures.length, 1);
   assert.match(mounted.container.textContent, /recovered widget/);
 
+  await mounted.unmount();
+});
+
+test("wires renderer tool/resource handlers through the D6 seam and cache", async () => {
+  const captures = [];
+  const published = [];
+  let resolveAction;
+  function CapturingRenderer(props) {
+    captures.push(props);
+    return React.createElement("div", null, "interactive widget");
+  }
+
+  const mounted = await mount({
+    renderer: CapturingRenderer,
+    interactionDependencies: {
+      publishAction: (input) => {
+        published.push(input);
+        return new Promise((resolve) => {
+          resolveAction = resolve;
+        });
+      },
+    },
+  });
+  const props = captures.at(-1);
+  let toolResponse;
+  await act(async () => {
+    toolResponse = props.onCallTool({
+      name: "weather",
+      arguments: { city: "New York" },
+    });
+    await Promise.resolve();
+  });
+  assert.deepEqual(published[0], {
+    anchor: anchor(),
+    agentPubkey: "agent-pubkey",
+    method: "tools/call",
+    params: { name: "weather", arguments: { city: "New York" } },
+    timeoutMs: undefined,
+  });
+  assert.match(mounted.container.textContent, /Waiting for the agent/);
+
+  resolveAction({
+    id: "result-id",
+    pubkey: "agent-pubkey",
+    createdAt: 2,
+    channelId: "channel-id",
+    actionId: "action-id",
+    instance: "instance-id",
+    payload: {
+      source: "inline",
+      value: { content: [{ type: "text", text: "done" }] },
+    },
+  });
+  await act(async () => {
+    assert.deepEqual(await toolResponse, {
+      content: [{ type: "text", text: "done" }],
+    });
+  });
+
+  assert.deepEqual(
+    await props.onReadResource({
+      uri: "https://relay.example.test/media/weather.html",
+    }),
+    {
+      contents: [
+        {
+          uri: "https://relay.example.test/media/weather.html",
+          mimeType: "text/html",
+          text: VERIFIED_D2_HTML,
+        },
+      ],
+    },
+  );
+  assert.equal(published.length, 1, "anchor resource must not republish/fetch");
   await mounted.unmount();
 });
 
