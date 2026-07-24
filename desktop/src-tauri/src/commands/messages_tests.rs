@@ -110,6 +110,35 @@ fn channel_messages_before_filter_sends_before_id_the_relay_reads() {
 }
 
 #[test]
+fn timeline_read_filters_include_mcp_app_messages() {
+    let mcp_app_kind = buzz_core_pkg::kind::KIND_STREAM_MESSAGE_MCP_APP;
+
+    assert!(
+        TIMELINE_KINDS.contains(&mcp_app_kind),
+        "history, keyset, and thread-subtree reads must admit MCP app messages"
+    );
+    assert!(
+        crate::commands::channel_window::TIMELINE_KINDS.contains(&mcp_app_kind),
+        "server-assembled channel windows must admit MCP app messages"
+    );
+}
+
+#[test]
+fn get_event_filter_includes_mcp_app_messages_for_deep_links() {
+    let filter = build_get_event_filter("event-hex");
+    let kinds = filter["kinds"]
+        .as_array()
+        .expect("get_event filter must carry an explicit kind allowlist");
+
+    assert!(
+        kinds.contains(&serde_json::json!(
+            buzz_core_pkg::kind::KIND_STREAM_MESSAGE_MCP_APP
+        )),
+        "deep links must retrieve MCP app messages"
+    );
+}
+
+#[test]
 fn thread_replies_filter_carries_non_p_gated_kinds_to_clear_the_gate() {
     // The relay bridge p-gates EVERY filter before routing
     // (`p_gated_filters_authorized`): a kindless filter "could match" a

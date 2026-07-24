@@ -2,10 +2,11 @@ use tauri::State;
 
 use crate::{app_state::AppState, models::ChannelPageCursor, relay::query_relay};
 
-const TIMELINE_KINDS: [u32; 11] = [
+pub(super) const TIMELINE_KINDS: [u32; 12] = [
     9,
     40002,
     40008,
+    buzz_core_pkg::kind::KIND_STREAM_MESSAGE_MCP_APP,
     40099,
     43001,
     43002,

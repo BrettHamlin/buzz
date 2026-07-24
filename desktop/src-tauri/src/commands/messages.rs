@@ -27,10 +27,11 @@ use crate::{
 /// (`p_gated_filters_authorized`) without a `#p` tag — load-bearing for the
 /// thread-subtree read, whose relay routing keys off `#e`+`depth_limit` (not
 /// kind) but still passes through the p-gate before it runs.
-const TIMELINE_KINDS: [u32; 11] = [
+const TIMELINE_KINDS: [u32; 12] = [
     9,
     40002,
     40008,
+    buzz_core_pkg::kind::KIND_STREAM_MESSAGE_MCP_APP,
     40099,
     43001,
     43002,
@@ -38,6 +39,25 @@ const TIMELINE_KINDS: [u32; 11] = [
     43004,
     43005,
     43006,
+    buzz_core_pkg::kind::KIND_HUDDLE_STARTED,
+];
+
+const GET_EVENT_KINDS: [u32; 16] = [
+    0,
+    1,
+    3,
+    5,
+    7,
+    9,
+    30078,
+    40002,
+    40003,
+    40008,
+    buzz_core_pkg::kind::KIND_STREAM_MESSAGE_MCP_APP,
+    40099,
+    40100,
+    45001,
+    45003,
     buzz_core_pkg::kind::KIND_HUDDLE_STARTED,
 ];
 
@@ -410,20 +430,20 @@ pub async fn get_channel_messages_before(
 
 #[tauri::command]
 pub async fn get_event(event_id: String, state: State<'_, AppState>) -> Result<String, String> {
-    let events = query_relay(
-        &state,
-        &[serde_json::json!({
-            "ids": [event_id],
-            "kinds": [0, 1, 3, 5, 7, 9, 30078, 40002, 40003, 40008, 40099, 40100, 45001, 45003, buzz_core_pkg::kind::KIND_HUDDLE_STARTED],
-            "limit": 1
-        })],
-    )
-    .await?;
+    let events = query_relay(&state, &[build_get_event_filter(&event_id)]).await?;
 
     let ev = events
         .first()
         .ok_or_else(|| "event not found".to_string())?;
     serde_json::to_string(ev).map_err(|e| format!("serialize event: {e}"))
+}
+
+fn build_get_event_filter(event_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ids": [event_id],
+        "kinds": GET_EVENT_KINDS,
+        "limit": 1,
+    })
 }
 
 // ── Writes ──────────────────────────────────────────────────────────────────
