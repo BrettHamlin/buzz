@@ -253,13 +253,15 @@ Automatic capture requires two agent-facing capabilities: the tool result must
 preserve the exact structured `ui://` URI, and the same runtime must expose an
 existing read for that resource. Configuring an MCP server, observing an ACP
 tool-call log, or seeing a CLI's unrelated global resource tool is not enough.
-These checks deliberately did not add a server, start a harness process, create
-a connection, or require a provider credential.
+The initial capability audit did not add a server, start a harness process,
+create a connection, or require a provider credential. The Codex row below
+adds the subsequent bounded autonomous smoke using the harness's existing MCP
+handoff.
 
 | Runtime | Structured URI and resource-read result | Autonomous capture viability | Check method and observed result |
 |---|---|---|---|
 | Claude Code via `claude-agent-acp` | Unverified for the agent; not available through the ACP report | The runtime is not required for this feature and is not an accepted smoke choice yet | Adapter source evidence in §9.1 shows tool results become text/image ACP blocks and strip `_meta`; the local `claude` binary reported `2.1.218`, but `claude-agent-acp` was not installed and no UI-declaring server was configured. The adapter's reporting behavior cannot establish what the native agent exposes to its model. |
-| Codex via `codex-acp` | Unverified | Not an accepted smoke choice yet | `codex` CLI `0.144.1` is installed, but `codex-acp` is not. The adapter shape documented in §9.1 can carry a `rawOutput`, yet `buzz-acp` only logs ACP tool-update title/kind/status and never feeds `rawOutput` into another agent turn. No source or live run here proves preservation of `_meta.ui.resourceUri` or an agent-usable resource read. |
+| Codex via `@agentclientprotocol/codex-acp` 1.1.7 | Verified | Verified autonomous capture runtime | Bounded smoke used the existing Codex/ChatGPT login with `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` explicitly unset and simple mode disabled. On a user turn that asked only for `get_weather`, the agent called `mcp__ui_mcp_server__get_weather`, received `_meta.ui.resourceUri = ui://par233/weather-widget.html`, listed and read that exact resource, then autonomously ran `buzz app post`. It posted kind-40009 `a80faed3e5d5c91910ebbfec4bc06cba67342f61a6d053f622bcea40e6f25733` (instance `7c5b140f-0222-47b3-9142-67213b46dab3`); the fixture and fetched blob both hash to `46c3fc9426a05a4aaa33d26bfd5e7818d0eb18db542e20a7666c9eeaf31c37d8`. Bounded transcript: `/private/tmp/par233-smoke/runtime-agnostic-transcript.md`. |
 | Goose | Unavailable | Manual fallback only | `command -v goose` failed (`command not found`), so no Goose resource read or capture could be attempted. |
 | Built-in `buzz-agent` | Not supported | Manual fallback only | `McpRegistry` converts MCP results to text/image `ToolResultContent`; `RawContent::ResourceLink` becomes text and `RawContent::Resource` is elided, while tool-result `_meta` is not retained. It exposes no MCP `resources/read` operation. |
 
@@ -268,11 +270,10 @@ the agent may only use `buzz app post --html <file|->` with HTML it already has
 through its normal authorized tools. It must not add a connection, launch a
 helper, or bypass the sandbox/CSP/signer path to obtain a `ui://` resource.
 
-**Current smoke blocker:** no installed harness-supported runtime has been
-verified to expose both capabilities, and no UI-declaring MCP server is
-configured. A valid autonomous smoke must use an already-supported runtime
-only after a direct agent-facing capability check; it must not be replaced by
-a scripted CLI post or made contingent on Claude Code or Anthropic credentials.
+**Empirical autonomous smoke:** the Codex ACP run above proves the base-prompt
+path without a widget-specific user instruction, a scripted CLI-only post, or
+Claude Code/Anthropic credentials. Other runtimes remain manual-fallback only
+unless they independently demonstrate both agent-facing capabilities.
 
 ## 8. Feature flag
 
