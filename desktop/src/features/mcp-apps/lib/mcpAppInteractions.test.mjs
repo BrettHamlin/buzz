@@ -187,3 +187,42 @@ test("each link is confirmed before opening, and cancellation prevents navigatio
   await confirmed;
   assert.deepEqual(opened, ["https://confirm.example.test/path"]);
 });
+
+test("a repeated confirm cannot orphan the next queued link", async () => {
+  const opened = [];
+  const visible = [];
+  let releaseFirstOpen;
+  const gate = new McpAppLinkConfirmationGate(
+    async (url) => {
+      opened.push(url);
+      if (url === "https://first.example.test/path") {
+        await new Promise((resolve) => {
+          releaseFirstOpen = resolve;
+        });
+      }
+    },
+    (request) => visible.push(request?.url ?? null),
+  );
+
+  const first = gate.request("https://first.example.test/path");
+  const second = gate.request("https://second.example.test/path");
+  const firstConfirm = gate.confirm();
+  await gate.confirm();
+  assert.deepEqual(opened, ["https://first.example.test/path"]);
+
+  releaseFirstOpen();
+  await firstConfirm;
+  await first;
+  assert.deepEqual(visible, [
+    "https://first.example.test/path",
+    "https://second.example.test/path",
+  ]);
+
+  await gate.confirm();
+  await second;
+  assert.deepEqual(opened, [
+    "https://first.example.test/path",
+    "https://second.example.test/path",
+  ]);
+  assert.equal(visible.at(-1), null);
+});

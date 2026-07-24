@@ -174,6 +174,7 @@ export class McpAppLinkConfirmationGate {
     resolve: () => void;
     reject: (error: Error) => void;
   }> = [];
+  private confirming = false;
   private readonly openExternalLink: (url: string) => Promise<void>;
   private readonly onChange: (request: McpAppLinkRequest | null) => void;
 
@@ -205,7 +206,8 @@ export class McpAppLinkConfirmationGate {
 
   async confirm(): Promise<void> {
     const current = this.queue[0];
-    if (!current) return;
+    if (!current || this.confirming) return;
+    this.confirming = true;
 
     try {
       await this.openExternalLink(current.request.url);
@@ -215,7 +217,9 @@ export class McpAppLinkConfirmationGate {
         error instanceof Error ? error : new Error("Unable to open link."),
       );
     } finally {
-      this.queue.shift();
+      const currentIndex = this.queue.indexOf(current);
+      if (currentIndex >= 0) this.queue.splice(currentIndex, 1);
+      this.confirming = false;
       this.notify();
     }
   }
