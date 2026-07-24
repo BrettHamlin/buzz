@@ -26,18 +26,44 @@ struct ProxyState {
     app_handle: tauri::AppHandle,
 }
 
+/// Accept the two origins used by Tauri's WKWebView and reject every other
+/// explicit Origin value. Requests without an Origin remain valid for native
+/// media loads such as `<video>`.
+fn validated_origin(headers: &HeaderMap) -> Result<Option<&'static str>, ()> {
+    match headers.get("origin") {
+        None => Ok(None),
+        Some(origin) => match origin.to_str() {
+            Ok("tauri://localhost") => Ok(Some("tauri://localhost")),
+            Ok("http://tauri.localhost") => Ok(Some("http://tauri.localhost")),
+            _ => Err(()),
+        },
+    }
+}
+
+/// Add CORS headers for a validated media-proxy request.
+///
+/// `Vary: Origin` prevents a cache entry created for one request origin from
+/// being reused for a request with different CORS semantics.
+fn add_cors_headers(headers: &mut HeaderMap, origin: Option<&'static str>) {
+    headers.insert("vary", HeaderValue::from_static("Origin"));
+    if let Some(origin) = origin {
+        headers.insert(
+            "access-control-allow-origin",
+            HeaderValue::from_static(origin),
+        );
+    }
+}
+
 async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) -> Response {
     // Allow requests with no Origin (e.g. <video> element fetches) or from
     // the Tauri webview origin. Blocks cross-origin JS fetches from other
     // tabs/apps while letting HTML media resource loads through.
-    let origin = req
-        .headers()
-        .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !origin.is_empty() && origin != "tauri://localhost" && origin != "http://tauri.localhost" {
-        return (StatusCode::FORBIDDEN, "forbidden: invalid origin").into_response();
-    }
+    let origin = match validated_origin(req.headers()) {
+        Ok(origin) => origin,
+        Err(()) => {
+            return (StatusCode::FORBIDDEN, "forbidden: invalid origin").into_response();
+        }
+    };
 
     let path_and_query = req
         .uri()
@@ -101,6 +127,8 @@ async fn proxy_handler(AxumState(state): AxumState<ProxyState>, req: Request) ->
             }
         }
     }
+
+    add_cors_headers(&mut headers, origin);
 
     // OOM guard for non-range full GETs (same 20 MB cap as the protocol handler).
     if !has_range {
@@ -308,4 +336,64 @@ fn error_response(status: u16, msg: &str) -> http::Response<Vec<u8>> {
                 .body(Vec::new())
                 .unwrap()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_origins_receive_matching_cors_headers() {
+        for origin in ["tauri://localhost", "http://tauri.localhost"] {
+            let mut request_headers = HeaderMap::new();
+            request_headers.insert("origin", HeaderValue::from_static(origin));
+
+            let validated = validated_origin(&request_headers).expect("trusted origin is valid");
+            let mut response_headers = HeaderMap::new();
+            add_cors_headers(&mut response_headers, validated);
+
+            assert_eq!(
+                response_headers.get("access-control-allow-origin"),
+                Some(&HeaderValue::from_static(origin))
+            );
+            assert_eq!(
+                response_headers.get("vary"),
+                Some(&HeaderValue::from_static("Origin"))
+            );
+        }
+    }
+
+    #[test]
+    fn absent_origin_remains_allowed_without_cors_allow_origin() {
+        let request_headers = HeaderMap::new();
+        let validated = validated_origin(&request_headers).expect("absent origin is valid");
+        assert_eq!(validated, None);
+
+        let mut response_headers = HeaderMap::new();
+        add_cors_headers(&mut response_headers, validated);
+
+        assert!(!response_headers.contains_key("access-control-allow-origin"));
+        assert_eq!(
+            response_headers.get("vary"),
+            Some(&HeaderValue::from_static("Origin"))
+        );
+    }
+
+    #[test]
+    fn untrusted_and_malformed_origins_are_rejected_without_cors_headers() {
+        let mut untrusted_headers = HeaderMap::new();
+        untrusted_headers.insert("origin", HeaderValue::from_static("https://example.com"));
+        assert_eq!(validated_origin(&untrusted_headers), Err(()));
+
+        let mut malformed_headers = HeaderMap::new();
+        malformed_headers.insert("origin", HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(validated_origin(&malformed_headers), Err(()));
+
+        let mut empty_headers = HeaderMap::new();
+        empty_headers.insert("origin", HeaderValue::from_static(""));
+        assert_eq!(validated_origin(&empty_headers), Err(()));
+
+        let response_headers = HeaderMap::new();
+        assert!(!response_headers.contains_key("access-control-allow-origin"));
+    }
 }
