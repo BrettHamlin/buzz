@@ -234,34 +234,45 @@ teaches: *when a tool you called declares an interactive UI
 (`_meta.ui.resourceUri`), read its `ui://` template through your MCP
 resource access and post it with `buzz app post`, passing the tool's input
 and result.* No interception, no side-channel connections, no new
-processes. Requirements and accepted trades:
+processes. This is runtime-agnostic: it applies only when the agent itself
+receives the structured URI and can read that exact resource through its
+already-connected MCP server. Requirements and accepted trades:
 
-- The agent runtime must support MCP resource reads (Claude Code does —
-  `ListMcpResources`/`ReadMcpResource`; verify Codex and Goose during
-  implementation). Runtimes without resource access still have the full
-  manual path (`--html` from any file the agent can produce).
+- The agent must have both structured `_meta.ui.resourceUri` visibility and
+  MCP resource reads. An ACP adapter's log or `rawOutput` field is not proof
+  that the agent can see either capability. Runtimes without both have only
+  the manual path (`--html` from any file the agent can produce).
 - Capture is prompt-driven, therefore probabilistic, not guaranteed. This
   is the same reliability class as every other base-prompt behavior the
   harness relies on, and it is the accepted trade for keeping the harness
   out of the agent's tool traffic (§9.1).
 
-### Runtime resource-read checks (2026-07-23)
+### Runtime capture checks (2026-07-23)
 
-Resource-read support means a running agent can use its existing MCP resource
-access to read the exact `ui://` URI reported by a tool it called. Configuring
-an MCP server is not itself a resource-read result. These checks deliberately
-do not add a server, start a harness process, or create a connection.
+Automatic capture requires two agent-facing capabilities: the tool result must
+preserve the exact structured `ui://` URI, and the same runtime must expose an
+existing read for that resource. Configuring an MCP server, observing an ACP
+tool-call log, or seeing a CLI's unrelated global resource tool is not enough.
+These checks deliberately did not add a server, start a harness process, create
+a connection, or require a provider credential.
 
-| Runtime | Resource-read result | Capture viability | Check method and observed result |
+| Runtime | Structured URI and resource-read result | Autonomous capture viability | Check method and observed result |
 |---|---|---|---|
-| Claude Code 2.1.218 | Supported surface; not exercised against a `ui://` server in this worktree | Eligible when the connected server exposes the resource; the unaided harness smoke remains required | `claude --version` returned `2.1.218 (Claude Code)` and `claude mcp --help` confirmed the installed MCP runtime. Claude Code exposes `ListMcpResources` / `ReadMcpResource`, but this checkout has no configured UI-declaring MCP server to perform a read without adding external state. |
-| Codex CLI 0.144.1 | Available in the current Codex runtime; no `ui://` server was attached to exercise it | Eligible when the current session exposes the called server's resource | `codex --version` returned `codex-cli 0.144.1`; this session exposes the existing `list_mcp_resources` and `read_mcp_resource` operations. No configured MCP App resource was available, so this is capability evidence rather than an end-to-end capture. |
-| Goose | Not available in this environment | Manual fallback only | `command -v goose` failed (`command not found`), so no Goose resource read or capture could be attempted. |
+| Claude Code via `claude-agent-acp` | Unverified for the agent; not available through the ACP report | The runtime is not required for this feature and is not an accepted smoke choice yet | Adapter source evidence in §9.1 shows tool results become text/image ACP blocks and strip `_meta`; the local `claude` binary reported `2.1.218`, but `claude-agent-acp` was not installed and no UI-declaring server was configured. The adapter's reporting behavior cannot establish what the native agent exposes to its model. |
+| Codex via `codex-acp` | Unverified | Not an accepted smoke choice yet | `codex` CLI `0.144.1` is installed, but `codex-acp` is not. The adapter shape documented in §9.1 can carry a `rawOutput`, yet `buzz-acp` only logs ACP tool-update title/kind/status and never feeds `rawOutput` into another agent turn. No source or live run here proves preservation of `_meta.ui.resourceUri` or an agent-usable resource read. |
+| Goose | Unavailable | Manual fallback only | `command -v goose` failed (`command not found`), so no Goose resource read or capture could be attempted. |
+| Built-in `buzz-agent` | Not supported | Manual fallback only | `McpRegistry` converts MCP results to text/image `ToolResultContent`; `RawContent::ResourceLink` becomes text and `RawContent::Resource` is elided, while tool-result `_meta` is not retained. It exposes no MCP `resources/read` operation. |
 
 For a runtime without usable resource access, there is no automatic substitute:
 the agent may only use `buzz app post --html <file|->` with HTML it already has
 through its normal authorized tools. It must not add a connection, launch a
 helper, or bypass the sandbox/CSP/signer path to obtain a `ui://` resource.
+
+**Current smoke blocker:** no installed harness-supported runtime has been
+verified to expose both capabilities, and no UI-declaring MCP server is
+configured. A valid autonomous smoke must use an already-supported runtime
+only after a direct agent-facing capability check; it must not be replaced by
+a scripted CLI post or made contingent on Claude Code or Anthropic credentials.
 
 ## 8. Feature flag
 
