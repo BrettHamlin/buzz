@@ -5,6 +5,7 @@ mod app_actions;
 mod config;
 mod engram_fetch;
 mod filter;
+mod mcp_apps;
 mod observer;
 mod pool;
 mod pool_lifecycle;
@@ -2961,6 +2962,56 @@ fn spawn_failure_notice(
     }
 }
 
+/// Atomically hand a completed channel turn's agent to its one allowed MCP
+/// App capture continuation. The agent is moved directly into the new task;
+/// it is never returned to an idle pool slot between the originating turn and
+/// the continuation, so a different channel cannot claim or replace its ACP
+/// session in that window.
+fn spawn_mcp_app_capture_continuation(
+    pool: &mut AgentPool,
+    config: &Config,
+    agent: OwnedAgent,
+    capture: mcp_apps::CaptureContinuation,
+) {
+    let agent_index = agent.index;
+    let channel_id = capture.context.channel_id;
+    let result_tx = pool.result_tx();
+    let turn_id = Uuid::new_v4().to_string();
+    let task_turn_id = turn_id.clone();
+    let idle_timeout = Duration::from_secs(config.idle_timeout_secs);
+    let max_turn_duration = Duration::from_secs(config.max_turn_duration_secs);
+    let session_id = capture.context.session_id.clone();
+
+    let abort_handle = pool.join_set.spawn(async move {
+        pool::run_mcp_app_capture_task(
+            agent,
+            capture,
+            idle_timeout,
+            max_turn_duration,
+            result_tx,
+            task_turn_id,
+        )
+        .await;
+    });
+    pool.task_map_mut().insert(
+        abort_handle.id(),
+        pool::TaskMeta {
+            agent_index,
+            channel_id: Some(channel_id),
+            turn_id,
+            recoverable_batch: None,
+            control_tx: None,
+            steer_tx: None,
+        },
+    );
+    tracing::info!(
+        agent = agent_index,
+        channel = %channel_id,
+        session = %session_id,
+        "MCP App capture continuation atomically claimed originating agent"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_prompt_result(
     pool: &mut AgentPool,
@@ -2989,6 +3040,34 @@ fn handle_prompt_result(
     // branch below records what actually happened; only the hard-timeout
     // match arm in the death_message construction reads it.
     let mut hard_timeout_fate_suffix: Option<&'static str> = None;
+
+    // Take the capture before any agent can re-enter the pool. Only a normal
+    // `end_turn` whose channel still owns the exact recorded ACP session may
+    // hand off. Every other result clears any partial state and fails closed.
+    let capture_continuation = match (&result.source, &result.outcome) {
+        (PromptSource::Channel(channel_id), PromptOutcome::Ok(acp::StopReason::EndTurn))
+            if !removed_channels.contains(channel_id) =>
+        {
+            let session_id = result.agent.state.sessions.get(channel_id).cloned();
+            match session_id {
+                Some(session_id) => {
+                    result
+                        .agent
+                        .acp
+                        .take_mcp_app_capture(*channel_id, &session_id, &result.turn_id)
+                }
+                None => {
+                    result.agent.acp.clear_mcp_app_capture();
+                    None
+                }
+            }
+        }
+        _ => {
+            result.agent.acp.clear_mcp_app_capture();
+            None
+        }
+    };
+    let capture_handoff = capture_continuation.is_some();
 
     // Requeue BEFORE mark_complete: requeue() sets retry_after with a future
     // deadline, and mark_complete() checks for it to decide whether to preserve
@@ -3084,7 +3163,12 @@ fn handle_prompt_result(
     }
 
     match &result.source {
-        PromptSource::Channel(ch) => queue.mark_complete(*ch),
+        PromptSource::Channel(ch) if !capture_handoff => queue.mark_complete(*ch),
+        PromptSource::Channel(_) => {
+            // Keep the channel in-flight until the direct continuation exits.
+            // This preserves the original turn's queue ordering while the
+            // same agent/session performs the bound capture.
+        }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
     }
 
@@ -3150,7 +3234,11 @@ fn handle_prompt_result(
                 outcome = outcome_label,
                 "agent_returned"
             );
-            pool.return_agent(result.agent);
+            if let Some(capture) = capture_continuation {
+                spawn_mcp_app_capture_continuation(pool, config, result.agent, capture);
+            } else {
+                pool.return_agent(result.agent);
+            }
         }
         // Fatal outcomes: the agent subprocess is dead or poisoned — respawn it.
         PromptOutcome::AgentExited | PromptOutcome::Timeout(_) => {
@@ -4868,6 +4956,52 @@ mod error_outcome_emission_tests {
             // non-systemPrompt path, the simplest valid value.
             protocol_version: 1,
         }
+    }
+
+    /// The capture continuation must receive the checked-out agent directly:
+    /// returning it to an idle slot before spawning would let a concurrent
+    /// dispatch claim the agent for another channel and replace the session.
+    #[tokio::test]
+    async fn capture_handoff_never_exposes_originating_agent_to_pool() {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let mut agent = dummy_agent(0).await;
+        agent.state.sessions.insert(channel_id, session_id.clone());
+
+        let capture = mcp_apps::CaptureContinuation {
+            context: mcp_apps::CaptureContext {
+                channel_id,
+                session_id,
+                turn_id: "origin-turn".into(),
+            },
+            call_id: "call-1".into(),
+            server: "weather".into(),
+            tool: "get_weather".into(),
+            input: serde_json::json!({"city": "New York"}),
+            result: serde_json::json!({"temperature": 72}),
+            resource_uri: "ui://weather/widget.html".into(),
+        };
+        let mut pool = AgentPool::from_slots(vec![None]);
+
+        spawn_mcp_app_capture_continuation(&mut pool, &test_config(), agent, capture);
+
+        assert!(
+            !pool.any_idle(),
+            "the originating agent must not become claimable before capture completes"
+        );
+        assert_eq!(pool.task_map().len(), 1);
+        let task = pool
+            .task_map()
+            .values()
+            .next()
+            .expect("capture task registered");
+        assert_eq!(task.agent_index, 0);
+        assert_eq!(task.channel_id, Some(channel_id));
+
+        // The test only proves the synchronous ownership handoff. Abort before
+        // the inert test subprocess can consume a prompt, then reap its task.
+        pool.join_set.abort_all();
+        while pool.join_set.join_next().await.is_some() {}
     }
 
     /// Drive one error outcome through `handle_prompt_result` and return how
