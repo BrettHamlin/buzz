@@ -115,6 +115,7 @@ export default defineConfig({
         "**/inbox-live-update.spec.ts",
         "**/mesh-compute.spec.ts",
         "**/observer-archive-policy.spec.ts",
+        "**/mcp-apps-smoke.spec.ts",
       ],
       use: {
         ...devices["Desktop Chrome"],
