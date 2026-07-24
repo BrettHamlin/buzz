@@ -350,6 +350,18 @@ export function parseMcpAppState(
   };
 }
 
+/**
+ * Re-validate a state payload after its verified blob bytes have been read.
+ * Inline payloads pass through the same schema in parseMcpAppState; blob
+ * payloads intentionally defer this parse until after fetchMcpAppBlob has
+ * checked their content address.
+ */
+export function parseMcpAppStatePayload(
+  content: string,
+): McpAppParseResult<McpAppStatePayload> {
+  return parsePayload(content, statePayloadSchema);
+}
+
 /** Parse a kind-43101 MCP App action result. */
 export function parseMcpAppActionResult(
   input: unknown,

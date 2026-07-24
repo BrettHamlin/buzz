@@ -241,6 +241,20 @@ test("mounts verified D2 HTML with parsed D1 payload and both host themes", asyn
   await dark.unmount();
 });
 
+test("forwards an explicit live null result instead of falling back to the anchor", async () => {
+  const captures = [];
+  function CapturingRenderer(props) {
+    captures.push(props);
+    return React.createElement("div", null, "fixture widget");
+  }
+
+  const mounted = await mount({ renderer: CapturingRenderer });
+  await mounted.render({ liveResult: null });
+
+  assert.deepEqual(captures.at(-1).toolResult, null);
+  await mounted.unmount();
+});
+
 test("contains renderer throws and resets for a replacement anchor", async (t) => {
   t.mock.method(console, "error", () => {});
   const captures = [];

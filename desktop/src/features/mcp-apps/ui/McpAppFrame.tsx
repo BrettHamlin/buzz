@@ -30,6 +30,8 @@ export type McpAppFrameProps = {
   anchor: McpAppAnchor;
   /** A trusted active-community relay URL, not an event-supplied blob URL. */
   relayUrl: string;
+  /** Latest verified 30178 result for this mounted widget instance. */
+  liveResult?: unknown;
   /** Test-only/narrow integration seam; production uses the verified D6 bridge. */
   interactionDependencies?: McpAppFrameInteractionDependencies;
 };
@@ -189,6 +191,7 @@ export function McpAppFrameRenderer({
   html,
   interactionDependencies,
   isDark,
+  liveResult,
   relayUrl,
   renderer: Renderer,
 }: McpAppFrameRendererProps) {
@@ -273,7 +276,13 @@ export function McpAppFrameRenderer({
             // D1 accepts any JSON result, while the upstream SDK's type only
             // expresses the narrower MCP CallToolResult shape. The verified D1
             // value is intentionally forwarded unchanged to the guest frame.
-            toolResult={anchor.app.toolResult as never}
+            // AppFrame sends ui/notifications/tool-result when this prop changes.
+            // `undefined` means no live state yet; JSON null is a real result.
+            toolResult={
+              (liveResult === undefined
+                ? anchor.app.toolResult
+                : liveResult) as never
+            }
           />
         </React.Suspense>
       </RendererBoundary>
