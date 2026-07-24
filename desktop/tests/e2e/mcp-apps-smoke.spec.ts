@@ -600,6 +600,25 @@ test.describe("MCP Apps timeline smoke", () => {
     await screenshotRow(page, row, "04-renderer-failure-fallback");
   });
 
+  test("does not subscribe to live state when widget verification falls back", async ({
+    page,
+  }) => {
+    await installMcpAppsScenario(page, { featureEnabled: true });
+    await captureMcpAppStateSubscriptionCount(page);
+    const event = await emitMcpAppAnchor(page, {
+      content: "Verification-failure MCP fallback fixture.",
+      pubkey: TEST_IDENTITIES.alice.pubkey,
+      widgetSha256: "0".repeat(64),
+    });
+    const row = messageRow(page, event.id);
+
+    await expect(
+      row.getByText("Verification-failure MCP fallback fixture."),
+    ).toBeVisible();
+    await expect(row.locator("iframe")).toHaveCount(0);
+    await expect.poll(() => mcpAppStateSubscriptionCount(page)).toBe(0);
+  });
+
   test("delivers latest 30178 state to the mounted guest and disposes on row navigation", async ({
     page,
   }) => {

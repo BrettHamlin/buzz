@@ -132,7 +132,7 @@ export function McpAppMessage({
     [featureEnabled, isKnownAgentPubkey, message],
   );
   const widget = useVerifiedWidget(anchor);
-  const liveResult = useMcpAppLiveState(anchor);
+  const liveResult = useMcpAppLiveState(widget ? anchor : null);
 
   if (!anchor || !widget) {
     return <Markdown className="max-w-full text-sm" content={message.body} />;
