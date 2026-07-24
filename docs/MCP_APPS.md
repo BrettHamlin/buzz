@@ -275,6 +275,45 @@ path without a widget-specific user instruction, a scripted CLI-only post, or
 Claude Code/Anthropic credentials. Other runtimes remain manual-fallback only
 unless they independently demonstrate both agent-facing capabilities.
 
+### Stock-server metadata blocker (PAR-242, 2026-07-24)
+
+The bounded fixture smoke above returned `_meta.ui.resourceUri` *in its tool
+result*. That does not establish the required stock-server path. The
+unmodified `@modelcontextprotocol/server-basic-react` 1.7.5 `get-time` tool
+declares `ui://get-time/mcp-app.html` on its **tool definition**, while its
+call result contains only the timestamp. The live Codex run therefore exposed
+two separate, unresolved metadata losses:
+
+1. **Codex model-visible tool output:** at `18:42:52.824Z`, the runtime trace
+   recorded an `mcp_tool_call_end` event containing
+   `mcp_app_resource_uri: "ui://get-time/mcp-app.html"`. At `18:42:52.941Z`,
+   the immediately following model-visible `custom_tool_call_output` contained
+   only the timestamp result. The model cannot read or post an exact URI it
+   was never given. (The same loss recurred at `18:44:10.443Z` and
+   `18:44:10.560Z`.)
+2. **ACP host update:** independently, `@agentclientprotocol/codex-acp` 1.1.7
+   drops the field when it maps a Codex `mcpToolCall` to ACP. Its
+   `createMcpToolCallUpdate` (`dist/index.js:22859-22867`) and completion
+   mapping (`:23863-23869`) emit only `{server, tool, arguments, result,
+   error}` through `createMcpRawOutput` (`:22964-22979`). The Buzz ACP client
+   can only receive those reduced `session/update` messages, so it has no
+   authoritative URI to observe.
+
+Buzz must not repair either loss by naming heuristics, a stock-response
+wrapper, or a second MCP connection: each would infer or acquire tool
+metadata outside the agent's existing authorized MCP session. The required
+upstream contracts are therefore:
+
+- the Codex MCP runtime must preserve the exact tool-definition URI as
+  structured metadata in the model-visible tool output; and
+- once that runtime item exposes the field, `codex-acp` must preserve the same
+  exact value in its `mcpToolCall` ACP start and completion updates for host
+  observability.
+
+The second change alone cannot repair the first: ACP updates arrive at the
+harness after the model's tool result has already been formed. This is an
+unresolved external-runtime blocker, not a passed stock-server capture.
+
 ## 8. Feature flag
 
 Entry added to `preview-features.json` (root manifest → auto-appears in
