@@ -23,6 +23,7 @@ import { resetSidebarRelayConnectionCardState } from "@/features/sidebar/ui/useS
 import { clearMarkdownNodeCache } from "@/shared/ui/markdown/nodeCache";
 import { resetVideoPlayerState } from "@/shared/ui/videoPlayerState";
 import { resetMcpAppBlobCache } from "@/features/mcp-apps/lib/blobFetch";
+import { resetMcpAppRelayBridge } from "@/features/mcp-apps/lib/relayBridge";
 
 import { initFirstCommunity } from "./communityStorage";
 import type { Community } from "./types";
@@ -48,6 +49,7 @@ function resetCommunityState(): void {
   clearSearchHitEventCache();
   clearMarkdownNodeCache();
   resetMcpAppBlobCache();
+  resetMcpAppRelayBridge();
 }
 
 type CommunityInitResult =
