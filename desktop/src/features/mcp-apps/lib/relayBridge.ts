@@ -98,6 +98,16 @@ export class McpAppActionCommunityResetError extends Error {
   }
 }
 
+/** A signed action ID is already awaiting a result in this community. */
+export class McpAppActionCollisionError extends Error {
+  readonly code = "action_id_collision";
+
+  constructor(actionId: string) {
+    super(`MCP App action ${actionId} is already pending.`);
+    this.name = "McpAppActionCollisionError";
+  }
+}
+
 function disposeSubscription(unsubscribe: Unsubscribe | null): void {
   if (!unsubscribe) return;
   try {
@@ -198,6 +208,15 @@ async function startAction(
 
     if (generation !== communityGeneration) {
       reject(new McpAppActionCommunityResetError());
+      return;
+    }
+
+    // Nostr event IDs are normally unique, but a deterministic signer or test
+    // double can return the same ID twice. Never replace an existing waiter:
+    // doing so would orphan its promise and subscription. The second caller
+    // receives a typed rejection before it can subscribe or publish.
+    if (pendingActions.has(event.id)) {
+      reject(new McpAppActionCollisionError(event.id));
       return;
     }
 
