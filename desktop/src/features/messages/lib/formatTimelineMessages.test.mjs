@@ -11,9 +11,12 @@ import {
 } from "./formatTimelineMessages.ts";
 import {
   CHANNEL_AUX_EVENT_KINDS,
+  CHANNEL_EVENT_KINDS,
+  CHANNEL_MESSAGE_EVENT_KINDS,
   CHANNEL_TIMELINE_CONTENT_KINDS,
   KIND_HUDDLE_ENDED,
   KIND_HUDDLE_STARTED,
+  KIND_STREAM_MESSAGE_MCP_APP,
 } from "@/shared/constants/kinds";
 
 const HEX64_A =
@@ -654,6 +657,22 @@ test("countTopLevelTimelineRows counts huddle start rows", () => {
 
 test("huddle ended stays lifecycle-only, not a timeline row", () => {
   assert.equal(isTimelineContentEvent({ kind: KIND_HUDDLE_ENDED }), false);
+});
+
+test("kind 40009 is admitted live, retained in history, and formatted", () => {
+  assert.ok(CHANNEL_MESSAGE_EVENT_KINDS.includes(KIND_STREAM_MESSAGE_MCP_APP));
+  assert.ok(CHANNEL_EVENT_KINDS.includes(KIND_STREAM_MESSAGE_MCP_APP));
+  assert.ok(
+    CHANNEL_TIMELINE_CONTENT_KINDS.includes(KIND_STREAM_MESSAGE_MCP_APP),
+  );
+
+  const event = streamMessage({ kind: KIND_STREAM_MESSAGE_MCP_APP });
+  assert.equal(isTimelineContentEvent(event), true);
+
+  const formatted = formatTimelineMessages([event], null, undefined, null);
+  assert.equal(formatted.length, 1);
+  assert.equal(formatted[0].kind, KIND_STREAM_MESSAGE_MCP_APP);
+  assert.equal(formatted[0].body, event.content);
 });
 
 // Guardrail: the history fetch requests exactly CHANNEL_TIMELINE_CONTENT_KINDS,

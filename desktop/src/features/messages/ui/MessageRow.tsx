@@ -26,7 +26,9 @@ import {
 import {
   KIND_HUDDLE_STARTED,
   KIND_STREAM_MESSAGE_DIFF,
+  KIND_STREAM_MESSAGE_MCP_APP,
 } from "@/shared/constants/kinds";
+import { McpAppMessage } from "@/features/mcp-apps/ui/McpAppMessage";
 import { getConfigNudgeAuthorPubkey } from "@/features/messages/ui/configNudgeAuthPubkey";
 import { cn } from "@/shared/lib/cn";
 import { normalizePubkey } from "@/shared/lib/pubkey";
@@ -332,6 +334,13 @@ export const MessageRow = React.memo(
               channelId={channelId}
               message={message}
               onOpenThread={onReply}
+            />
+          );
+        case KIND_STREAM_MESSAGE_MCP_APP:
+          return (
+            <McpAppMessage
+              isKnownAgentPubkey={isKnownAgentPubkey}
+              message={message}
             />
           );
         default:
