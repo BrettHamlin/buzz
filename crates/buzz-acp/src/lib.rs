@@ -3164,10 +3164,13 @@ fn handle_prompt_result(
 
     match &result.source {
         PromptSource::Channel(ch) if !capture_handoff => queue.mark_complete(*ch),
-        PromptSource::Channel(_) => {
+        PromptSource::Channel(ch) => {
             // Keep the channel in-flight until the direct continuation exits.
             // This preserves the original turn's queue ordering while the
-            // same agent/session performs the bound capture.
+            // same agent/session performs the bound capture. Renew its
+            // reservation for the continuation's full turn budget so the
+            // queue cannot auto-expire and dispatch this channel concurrently.
+            queue.extend_in_flight_deadline(*ch, config.max_turn_duration_secs);
         }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
     }
@@ -4870,7 +4873,7 @@ mod error_outcome_emission_tests {
     use crate::pool::{
         AgentPool, OwnedAgent, PromptOutcome, PromptResult, PromptSource, TimeoutKind,
     };
-    use crate::queue::{BatchEvent, FlushBatch};
+    use crate::queue::{BatchEvent, FlushBatch, QueuedEvent};
     use nostr::{EventBuilder, Keys, Kind};
     use std::collections::HashSet;
 
@@ -5000,6 +5003,126 @@ mod error_outcome_emission_tests {
 
         // The test only proves the synchronous ownership handoff. Abort before
         // the inert test subprocess can consume a prompt, then reap its task.
+        pool.join_set.abort_all();
+        while pool.join_set.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn capture_handoff_renews_channel_reservation_and_blocks_same_channel_dispatch() {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let turn_id = "origin-turn".to_string();
+        let mut agent = dummy_agent(0).await;
+        agent.state.sessions.insert(channel_id, session_id.clone());
+        agent
+            .acp
+            .begin_mcp_app_capture(channel_id, session_id, turn_id.clone());
+        agent
+            .acp
+            .observe_mcp_app_update_for_test(&serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "rawInput": {
+                    "server": "weather",
+                    "tool": "get_weather",
+                    "arguments": {"city": "New York"}
+                },
+                "_meta": {"mcp_app_resource_uri": "ui://weather/widget.html"}
+            }));
+        agent
+            .acp
+            .observe_mcp_app_update_for_test(&serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "completed",
+                "rawOutput": {"result": {"temperature": 72}},
+                "_meta": {"mcp_app_resource_uri": "ui://weather/widget.html"}
+            }));
+
+        let event = EventBuilder::text_note("first")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let mut queue = EventQueue::new(config::DedupMode::Queue).with_in_flight_deadline(1);
+        assert!(queue.push(QueuedEvent {
+            channel_id,
+            event,
+            received_at: std::time::Instant::now(),
+            prompt_tag: "test".into(),
+        }));
+        let batch = queue
+            .flush_next()
+            .expect("first event should reserve channel");
+        let before = queue
+            .in_flight_deadline_for_test(channel_id)
+            .expect("original reservation deadline");
+
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_id = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_id,
+            crate::pool::TaskMeta {
+                agent_index: 0,
+                channel_id: Some(channel_id),
+                turn_id: turn_id.clone(),
+                recoverable_batch: None,
+                control_tx: None,
+                steer_tx: None,
+            },
+        );
+        let config = test_config();
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            PromptResult {
+                agent,
+                source: PromptSource::Channel(channel_id),
+                turn_id,
+                outcome: PromptOutcome::Ok(acp::StopReason::EndTurn),
+                batch: Some(batch),
+            },
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            None,
+        );
+
+        let after = queue
+            .in_flight_deadline_for_test(channel_id)
+            .expect("capture continuation keeps reservation");
+        assert!(
+            after > before,
+            "capture handoff must renew the turn deadline"
+        );
+        assert!(queue.is_channel_in_flight(channel_id));
+
+        let next_event = EventBuilder::text_note("second")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        assert!(queue.push(QueuedEvent {
+            channel_id,
+            event: next_event,
+            received_at: std::time::Instant::now(),
+            prompt_tag: "test".into(),
+        }));
+        assert!(
+            queue.flush_next().is_none(),
+            "same-channel work must remain blocked until capture continuation completes"
+        );
+
         pool.join_set.abort_all();
         while pool.join_set.join_next().await.is_some() {}
     }

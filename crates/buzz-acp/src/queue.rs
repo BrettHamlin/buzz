@@ -646,6 +646,11 @@ impl EventQueue {
         self.in_flight_channels.contains(&channel_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight_deadline_for_test(&self, channel_id: Uuid) -> Option<Instant> {
+        self.in_flight_deadlines.get(&channel_id).copied()
+    }
+
     // ── Goose-native steer withhold (side table) ──────────────────────────
     //
     // While a goose-native `_goose/unstable/session/steer` write is in flight
