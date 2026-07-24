@@ -33,6 +33,7 @@ use crate::acp::{
     resolve_model_switch_method, AcpClient, AcpError, McpServer, ModelSwitchMethod, StopReason,
 };
 use crate::config::{DedupMode, PermissionMode};
+use crate::mcp_apps::CaptureContinuation;
 use crate::observer;
 use crate::queue::{
     CancelReason, ContextMessage, ConversationContext, FlushBatch, PromptChannelInfo,
@@ -1198,6 +1199,102 @@ fn send_prompt_result(
     });
 }
 
+/// Run the one allowed MCP App capture continuation without returning the
+/// agent to the pool in between. The caller has already verified that this
+/// `OwnedAgent` still owns `capture.context.session_id` for the channel.
+///
+/// This deliberately bypasses the event queue: it is not a relay event and
+/// must not be merged with, replayed as, or mistaken for a user turn.
+pub async fn run_mcp_app_capture_task(
+    mut agent: OwnedAgent,
+    capture: CaptureContinuation,
+    idle_timeout: Duration,
+    max_turn_duration: Duration,
+    result_tx: mpsc::UnboundedSender<PromptResult>,
+    turn_id: String,
+) {
+    let channel_id = capture.context.channel_id;
+    let session_id = capture.context.session_id.clone();
+    let source = PromptSource::Channel(channel_id);
+
+    if agent.state.sessions.get(&channel_id) != Some(&session_id) {
+        // The originating session was rotated or invalidated before the
+        // handoff. Do not create a replacement session for a capture.
+        agent.acp.clear_mcp_app_capture();
+        send_prompt_result(
+            &result_tx,
+            &turn_id,
+            agent,
+            source,
+            PromptOutcome::Error(AcpError::Protocol(
+                "MCP App capture session no longer matches originating turn".into(),
+            )),
+            None,
+        );
+        return;
+    }
+
+    // The continuation is one-shot. Metadata produced while it runs is never
+    // eligible to schedule another continuation.
+    agent.acp.clear_mcp_app_capture();
+    agent.acp.set_observer_context(observer::context_for_turn(
+        Some(channel_id),
+        Some(session_id.clone()),
+        turn_id.clone(),
+        chrono::Utc::now().to_rfc3339(),
+    ));
+    agent.acp.observe(
+        "mcp_app_capture_started",
+        serde_json::json!({
+            "originTurnId": capture.context.turn_id,
+            "toolCallId": capture.call_id,
+            "server": capture.server,
+            "tool": capture.tool,
+            "resourceUri": capture.resource_uri,
+        }),
+    );
+
+    let prompt_result = agent
+        .acp
+        .session_prompt_with_idle_timeout(
+            &session_id,
+            &capture.prompt(),
+            idle_timeout,
+            max_turn_duration,
+        )
+        .await;
+
+    let outcome = match prompt_result {
+        Ok(stop_reason) => PromptOutcome::Ok(stop_reason),
+        Err(AcpError::IdleTimeout(_)) => {
+            match agent
+                .acp
+                .cancel_with_cleanup(&session_id, idle_timeout)
+                .await
+            {
+                Ok(_) => PromptOutcome::Timeout(TimeoutKind::Idle),
+                Err(AcpError::AgentExited) => {
+                    agent.state.invalidate_all();
+                    PromptOutcome::AgentExited
+                }
+                Err(error) => PromptOutcome::Error(error),
+            }
+        }
+        Err(AcpError::HardTimeout { silence }) => {
+            agent.state.invalidate_all();
+            PromptOutcome::Timeout(TimeoutKind::Hard {
+                recently_active: silence < RECENT_ACTIVITY_WINDOW,
+            })
+        }
+        Err(AcpError::AgentExited) => {
+            agent.state.invalidate_all();
+            PromptOutcome::AgentExited
+        }
+        Err(error) => PromptOutcome::Error(error),
+    };
+    send_prompt_result(&result_tx, &turn_id, agent, source, outcome, None);
+}
+
 /// Core async function spawned for each prompt.
 ///
 /// Lifecycle:
@@ -1774,6 +1871,17 @@ pub async fn run_prompt_task(
             .collect(),
         None => prompt_sections.iter().map(String::as_str).collect(),
     };
+
+    // Only ordinary channel turns observe MCP App metadata. Initial messages,
+    // heartbeats, and the later capture continuation itself never arm this
+    // state, so a continuation cannot recursively schedule another one.
+    if let PromptSource::Channel(channel_id) = &source {
+        agent
+            .acp
+            .begin_mcp_app_capture(*channel_id, session_id.clone(), turn_id.clone());
+    } else {
+        agent.acp.clear_mcp_app_capture();
+    }
 
     // When control_rx is Some (channel tasks), wrap the prompt in select! so
     // the main loop can cancel, interrupt, or rotate it. Heartbeats

@@ -13,6 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
+use crate::mcp_apps::{CaptureContext, CaptureContinuation, CaptureState};
 use crate::observer::{ObserverContext, ObserverHandle};
 use crate::usage::{TurnUsage, UsageTracker};
 
@@ -200,6 +201,9 @@ pub struct AcpClient {
     /// deltas. Both goose and buzz-agent emit this notification; goose gates
     /// on client capability advertisement, buzz-agent emits unconditionally.
     goose_usage: UsageTracker,
+    /// Per-turn, fail-closed MCP App capture state. Disabled except while a
+    /// normal channel prompt is in flight; continuations never enable it.
+    mcp_app_capture: CaptureState,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -492,6 +496,7 @@ impl AcpClient {
             active_run_id: None,
             steer_rx: None,
             goose_usage: UsageTracker::default(),
+            mcp_app_capture: CaptureState::default(),
         })
     }
 
@@ -810,6 +815,40 @@ impl AcpClient {
     /// Idempotent — safe to call when `steer_rx` is already `None`.
     pub fn clear_steer_rx(&mut self) {
         self.steer_rx = None;
+    }
+
+    /// Begin observing structured MCP App metadata for one ordinary channel
+    /// turn. The caller supplies the resolved ACP session, so a completed
+    /// capture can never be reused by another channel, turn, or session.
+    pub(crate) fn begin_mcp_app_capture(
+        &mut self,
+        channel_id: uuid::Uuid,
+        session_id: String,
+        turn_id: String,
+    ) {
+        self.mcp_app_capture.begin(CaptureContext {
+            channel_id,
+            session_id,
+            turn_id,
+        });
+    }
+
+    /// Take a completed capture only when the caller still owns its exact
+    /// channel/session/turn. Always clears state, including failed captures.
+    pub(crate) fn take_mcp_app_capture(
+        &mut self,
+        channel_id: uuid::Uuid,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Option<CaptureContinuation> {
+        self.mcp_app_capture
+            .take_if_bound_to(channel_id, session_id, turn_id)
+    }
+
+    /// Disable capture for error paths and for the one-shot capture
+    /// continuation itself, preventing continuation loops.
+    pub(crate) fn clear_mcp_app_capture(&mut self) {
+        self.mcp_app_capture.clear();
     }
 
     /// Returns `true` if no steer receiver is currently installed.
@@ -1522,6 +1561,7 @@ impl AcpClient {
     /// so callers can target `_goose/unstable/session/steer` at the correct run.
     fn handle_session_update(&mut self, msg: &serde_json::Value) -> bool {
         let update = &msg["params"]["update"];
+        self.mcp_app_capture.observe_update(update);
         let update_type = update
             .get("sessionUpdate")
             .and_then(|v| v.as_str())
