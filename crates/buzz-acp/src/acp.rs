@@ -852,8 +852,13 @@ impl AcpClient {
     }
 
     #[cfg(test)]
-    pub(crate) fn observe_mcp_app_update_for_test(&mut self, update: &serde_json::Value) {
-        self.mcp_app_capture.observe_update(update);
+    pub(crate) fn observe_mcp_app_update_for_test(
+        &mut self,
+        session_id: &str,
+        update: &serde_json::Value,
+    ) {
+        self.mcp_app_capture
+            .observe_update_from_session(Some(session_id), update);
     }
 
     /// Returns `true` if no steer receiver is currently installed.
@@ -1565,8 +1570,12 @@ impl AcpClient {
     /// `_meta.goose.activeRunId`, which seeds [`active_run_id`](Self::active_run_id)
     /// so callers can target `_goose/unstable/session/steer` at the correct run.
     fn handle_session_update(&mut self, msg: &serde_json::Value) -> bool {
-        let update = &msg["params"]["update"];
-        self.mcp_app_capture.observe_update(update);
+        let params = &msg["params"];
+        let update = &params["update"];
+        self.mcp_app_capture.observe_update_from_session(
+            params.get("sessionId").and_then(|value| value.as_str()),
+            update,
+        );
         let update_type = update
             .get("sessionUpdate")
             .and_then(|v| v.as_str())

@@ -5138,10 +5138,10 @@ mod error_outcome_emission_tests {
         agent.state.sessions.insert(channel_id, session_id.clone());
         agent
             .acp
-            .begin_mcp_app_capture(channel_id, session_id, turn_id.clone());
-        agent
-            .acp
-            .observe_mcp_app_update_for_test(&serde_json::json!({
+            .begin_mcp_app_capture(channel_id, session_id.clone(), turn_id.clone());
+        agent.acp.observe_mcp_app_update_for_test(
+            &session_id,
+            &serde_json::json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": "call-1",
                 "rawInput": {
@@ -5150,16 +5150,18 @@ mod error_outcome_emission_tests {
                     "arguments": {"city": "New York"}
                 },
                 "_meta": {"mcp_app_resource_uri": "ui://weather/widget.html"}
-            }));
-        agent
-            .acp
-            .observe_mcp_app_update_for_test(&serde_json::json!({
+            }),
+        );
+        agent.acp.observe_mcp_app_update_for_test(
+            &session_id,
+            &serde_json::json!({
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "call-1",
                 "status": "completed",
                 "rawOutput": {"result": {"temperature": 72}},
                 "_meta": {"mcp_app_resource_uri": "ui://weather/widget.html"}
-            }));
+            }),
+        );
 
         let event = EventBuilder::text_note("first")
             .sign_with_keys(&Keys::generate())
