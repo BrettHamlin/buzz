@@ -25,6 +25,14 @@ const POST_ENVELOPE_VERSION: u64 = 1;
 /// cannot make the CLI buffer an unbounded stdin stream.
 pub const MAX_POST_ENVELOPE_BYTES: usize = 1_048_576;
 
+/// Maximum serialized JSON size accepted for an MCP tool input in a stdin
+/// envelope.
+///
+/// This deliberately matches `buzz-acp`'s capture limit. Keeping the same
+/// bound here prevents a caller that bypasses ACP from producing an anchor
+/// event with input that the capture continuation itself would refuse.
+pub const MAX_POST_ENVELOPE_INPUT_BYTES: usize = 32 * 1024;
+
 /// Maximum result size kept in the anchor event's app payload.
 ///
 /// Results strictly greater than this value are uploaded to Blossom instead.
@@ -211,6 +219,10 @@ fn plan_post(
 fn plan_envelope_post(envelope: EnvelopePost) -> Result<(PostPlan, Vec<u8>), CliError> {
     validate_envelope_tool(&envelope.tool)?;
     validate_envelope_fallback(&envelope.fallback)?;
+    if envelope.html.is_empty() {
+        return Err(CliError::Usage("envelope html must not be empty".into()));
+    }
+    validate_envelope_input(envelope.input.as_ref())?;
 
     let channel = parse_uuid(&envelope.channel)
         .map_err(|_| CliError::Usage("envelope channel must be a UUID".into()))?;
@@ -222,9 +234,8 @@ fn plan_envelope_post(envelope: EnvelopePost) -> Result<(PostPlan, Vec<u8>), Cli
 
     let result_upload = match envelope.result.as_ref() {
         Some(result) => {
-            let bytes = serde_json::to_vec(result).map_err(|error| {
-                CliError::Usage(format!("envelope result is not serializable JSON: {error}"))
-            })?;
+            let bytes = serde_json::to_vec(result)
+                .map_err(|_| CliError::Usage("envelope result is not serializable JSON".into()))?;
             (bytes.len() > MAX_INLINE_RESULT_BYTES).then_some(bytes)
         }
         None => None,
@@ -266,13 +277,33 @@ fn validate_envelope_fallback(fallback: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+fn validate_envelope_input(input: Option<&serde_json::Value>) -> Result<(), CliError> {
+    let Some(input) = input else {
+        return Ok(());
+    };
+    let serialized = serde_json::to_vec(input)
+        .map_err(|_| CliError::Usage("envelope input is not serializable JSON".into()))?;
+    if serialized.len() > MAX_POST_ENVELOPE_INPUT_BYTES {
+        return Err(CliError::Usage(format!(
+            "envelope input exceeds maximum size of {MAX_POST_ENVELOPE_INPUT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn read_bounded_envelope<R: Read>(stdin: &mut R) -> Result<Vec<u8>, CliError> {
     let mut bytes = Vec::with_capacity(MAX_POST_ENVELOPE_BYTES.min(8_192));
     let mut chunk = [0_u8; 8_192];
     loop {
-        let read = stdin
-            .read(&mut chunk)
-            .map_err(|error| CliError::Other(format!("failed to read envelope stdin: {error}")))?;
+        let read = match stdin.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(CliError::Other(format!(
+                    "failed to read envelope stdin: {error}"
+                )));
+            }
+        };
         if read == 0 {
             return Ok(bytes);
         }
@@ -914,6 +945,33 @@ mod tests {
         ));
     }
 
+    struct InterruptedOnceReader {
+        bytes: Cursor<Vec<u8>>,
+        interrupted: bool,
+    }
+
+    impl std::io::Read for InterruptedOnceReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            std::io::Read::read(&mut self.bytes, buffer)
+        }
+    }
+
+    #[test]
+    fn stdin_envelope_retries_interrupted_reads() {
+        let bytes = serde_json::to_vec(&envelope_value("<main>widget</main>"))
+            .expect("test JSON serializes");
+        let mut stdin = InterruptedOnceReader {
+            bytes: Cursor::new(bytes),
+            interrupted: false,
+        };
+
+        assert!(envelope_post_from_stdin(&mut stdin).is_ok());
+    }
+
     #[test]
     fn stdin_envelope_validates_every_field_before_post_plan() {
         let mut invalid_channel = envelope_value("<main>widget</main>");
@@ -966,6 +1024,53 @@ mod tests {
             plan.inline_result,
             Some(serde_json::json!({"ok": true, "nested": {"n": 2}}))
         );
+    }
+
+    #[test]
+    fn stdin_envelope_rejects_empty_html_and_oversized_input_before_post_plan() {
+        let empty_html = parse_envelope(envelope_value("")).expect("the envelope shape is valid");
+        let empty_html_error = match plan_envelope_post(empty_html) {
+            Ok(_) => panic!("empty HTML must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(empty_html_error, CliError::Usage(_)));
+        assert_eq!(
+            empty_html_error.to_string(),
+            "envelope html must not be empty"
+        );
+
+        let exact_input = serde_json::Value::String("x".repeat(MAX_POST_ENVELOPE_INPUT_BYTES - 2));
+        assert_eq!(
+            serde_json::to_vec(&exact_input)
+                .expect("test JSON serializes")
+                .len(),
+            MAX_POST_ENVELOPE_INPUT_BYTES
+        );
+        let mut exact_envelope = envelope_value("<main>widget</main>");
+        exact_envelope["input"] = exact_input;
+        let exact = parse_envelope(exact_envelope).expect("the envelope shape is valid");
+        assert!(plan_envelope_post(exact).is_ok());
+
+        let sentinel = "payload-do-not-echo";
+        let oversized_input = serde_json::Value::String(format!(
+            "{sentinel}{}",
+            "x".repeat(MAX_POST_ENVELOPE_INPUT_BYTES - sentinel.len() - 1)
+        ));
+        assert_eq!(
+            serde_json::to_vec(&oversized_input)
+                .expect("test JSON serializes")
+                .len(),
+            MAX_POST_ENVELOPE_INPUT_BYTES + 1
+        );
+        let mut oversized_envelope = envelope_value("<main>widget</main>");
+        oversized_envelope["input"] = oversized_input;
+        let oversized = parse_envelope(oversized_envelope).expect("the envelope shape is valid");
+        let error = match plan_envelope_post(oversized) {
+            Ok(_) => panic!("oversized input must fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, CliError::Usage(_)));
+        assert!(!error.to_string().contains(sentinel));
     }
 
     #[test]

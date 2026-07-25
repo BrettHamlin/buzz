@@ -1850,7 +1850,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
+    use clap::{error::ErrorKind, CommandFactory};
 
     /// Smoke test: CLI definition is valid and parseable.
     #[test]
@@ -1877,11 +1877,21 @@ mod tests {
                 flag,
                 "legacy-value",
             ]);
-            assert!(
-                parsed.is_err(),
+            let error = match parsed {
+                Ok(_) => panic!("--stdin-envelope must conflict with {flag}"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.kind(),
+                ErrorKind::ArgumentConflict,
                 "--stdin-envelope must conflict with {flag}"
             );
         }
+    }
+
+    #[test]
+    fn stdin_envelope_post_parses_without_legacy_flags() {
+        assert!(Cli::try_parse_from(["buzz", "app", "post", "--stdin-envelope"]).is_ok());
     }
 
     #[test]
