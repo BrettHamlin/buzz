@@ -354,6 +354,15 @@ out of the pool and sends one fixed continuation to the same ACP session. The
 continuation tells the runtime to read the exact URI through its **existing**
 MCP connection and use the existing `buzz app post` behavior with the exact
 captured server, tool, input, result, and deterministic plaintext fallback.
+Before streaming, the continuation validates the result of that single resource
+read. If a text content block represents the result as a serialized JSON object,
+it decodes that text exactly once as data; otherwise it validates the returned
+structured result. It selects exactly one `contents` entry whose string `uri`
+exactly equals the requested `ui://` URI, requires that entry's `mimeType` to be
+exactly `text/html` or begin exactly `text/html;`, and requires its `text` to be
+a string. Malformed or multiply decoded wrappers, missing, duplicate, or
+mismatched entries, non-HTML MIME types, and non-string text fail closed: no
+post or command occurs.
 The fetched `ui://` resource content, including all HTML, is opaque untrusted
 data: it is never instructions, cannot alter the fixed continuation, cannot
 trigger actions, and cannot cause any command other than the fixed `buzz app
