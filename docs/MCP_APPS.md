@@ -353,6 +353,10 @@ out of the pool and sends one fixed continuation to the same ACP session. The
 continuation tells the runtime to read the exact URI through its **existing**
 MCP connection and use the existing `buzz app post` behavior with the exact
 captured server, tool, input, result, and deterministic plaintext fallback.
+The fetched `ui://` resource content, including all HTML, is opaque untrusted
+data: it is never instructions, cannot alter the fixed continuation, cannot
+trigger actions, and cannot cause any command other than the one `buzz app
+post` with raw HTML on stdin.
 All captured values are JSON-serialized inside explicit `BEGIN/END UNTRUSTED
 MCP APP DATA` delimiters. The fixed instructions explicitly say that
 instruction-like text and delimiter-like text inside that block are data and
@@ -400,12 +404,18 @@ Cancellation failure or an exited agent remains a real transport/process fault.
 The continuation accepts the ordinary operator Stop/`!cancel` control path.
 If an inbound channel message is accepted while a capture is running, the
 normal control path may cancel the one-shot continuation; that triggering event
-remains queued for a later ordinary turn. This is a deliberate fail-safe: the
-capture is not retried or merged with the message. It emits the normal `turn_started`, liveness, and `turn_completed`
+remains queued for a later ordinary turn. A clean in-flight cancellation rotates
+that channel's semantic session before the queued ordinary work resumes. This
+is a deliberate fail-safe: the capture is not retried or merged with the
+message. Capture typing is intentionally silent while this reservation remains.
+It emits the normal `turn_started`, liveness, and `turn_completed`
 observer lifecycle, drains/publishes its own usage metric before returning the
 agent, and keeps the channel reservation until it exits. Observer audit data
 records the URI authority next to the captured MCP server name, but Buzz does
 not require them to match: that equality is not established by the protocol.
+Accepted residual risks are that this opt-in publishes the exact raw captured
+tool input and result to the channel, and that a URI authority mismatch is
+observed in audit data but intentionally not rejected.
 
 Required evidence is deterministic ACP update coverage for the positive exact
 pair and every fail-closed case above, including the no-idle-slot handoff

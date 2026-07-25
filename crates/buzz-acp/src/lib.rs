@@ -3166,9 +3166,11 @@ fn handle_prompt_result(
         PromptSource::Channel(ch) => {
             // Keep the channel in-flight until the direct continuation exits.
             // This preserves the original turn's queue ordering while the
-            // same agent/session performs the bound capture. Renew its
-            // reservation for the continuation's full turn budget so the
-            // queue cannot auto-expire and dispatch this channel concurrently.
+            // same agent/session performs the bound capture. Extend its
+            // reservation monotonically: it never shortens an existing
+            // deadline; by default it is a no-op when the original deadline
+            // is already longer than the capture window. This prevents queue
+            // expiry from dispatching this channel concurrently.
             queue.extend_in_flight_deadline(*ch, config.mcp_app_capture_timeout_secs);
         }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
@@ -5277,22 +5279,27 @@ mod error_outcome_emission_tests {
     }
 
     #[tokio::test]
-    async fn capture_steer_clean_cancel_preserves_session_and_inbound_queue() {
-        let (result, channel_id, queued_inbound_channels) =
-            run_capture_control_task(ControlSignal::Steer).await;
+    async fn capture_clean_cancel_and_steer_invalidate_session_and_preserve_steer_inbound_queue() {
+        for (signal, expected_queued_inbound_channels) in
+            [(ControlSignal::Cancel, 0), (ControlSignal::Steer, 1)]
+        {
+            let (result, channel_id, queued_inbound_channels) =
+                run_capture_control_task(signal).await;
 
-        assert!(matches!(result.outcome, PromptOutcome::Cancelled));
-        assert_eq!(
-            result.agent.state.sessions.get(&channel_id),
-            Some(&"capture-session".to_string()),
-            "a clean Steer cancellation must preserve the synchronized capture session"
-        );
-        assert!(
-            result.batch.is_none(),
-            "a capture has no triggering batch to consume or requeue"
-        );
-
-        assert_eq!(queued_inbound_channels, 1);
+            assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+            assert!(
+                !result.agent.state.sessions.contains_key(&channel_id),
+                "a clean in-flight capture cancellation must force a fresh semantic session"
+            );
+            assert!(
+                result.batch.is_none(),
+                "a capture has no triggering batch to consume or requeue"
+            );
+            assert_eq!(
+                queued_inbound_channels, expected_queued_inbound_channels,
+                "only the Steer-triggering inbound event remains queued"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5414,7 +5421,7 @@ mod error_outcome_emission_tests {
             received_at: std::time::Instant::now(),
             prompt_tag: "test".into(),
         }));
-        let batch = queue
+        let _batch = queue
             .flush_next()
             .expect("first event should reserve channel");
         let before = queue
@@ -5455,7 +5462,7 @@ mod error_outcome_emission_tests {
                 source: PromptSource::Channel(channel_id),
                 turn_id,
                 outcome: PromptOutcome::Ok(acp::StopReason::EndTurn),
-                batch: Some(batch),
+                batch: None,
             },
             &mut heartbeat_in_flight,
             &removed_channels,

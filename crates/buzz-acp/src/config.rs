@@ -927,6 +927,16 @@ impl Config {
             }
         };
 
+        // A capture continuation has a deliberately shorter hard cap than an
+        // ordinary turn. Equality would let the two terminal deadlines race,
+        // making the capture-specific recovery contract nondeterministic.
+        if mcp_app_capture_timeout_secs >= max_turn_duration_secs {
+            return Err(ConfigError::ConfigFile(format!(
+                "mcp_app_capture_timeout ({}s) must be less than max_turn_duration ({}s)",
+                mcp_app_capture_timeout_secs, max_turn_duration_secs
+            )));
+        }
+
         // idle_timeout must be strictly less than max_turn_duration. If idle_timeout
         // >= max_turn_duration, the absolute wall-clock cap would fire before the idle
         // timeout ever could, making idle_timeout a dead letter.
@@ -2796,5 +2806,45 @@ channels = "ALL"
         const {
             assert!(MAX_TURN_DURATION_CEILING_SECS < u64::MAX - 100);
         }
+    }
+
+    #[test]
+    fn mcp_app_capture_timeout_must_be_strictly_less_than_max_turn_duration() {
+        let accepted = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--idle-timeout",
+            "1",
+            "--max-turn-duration",
+            "61",
+            "--mcp-app-capture-timeout",
+            "60",
+        ])
+        .expect("clap should parse accepted capture boundary");
+        assert!(
+            Config::from_args(accepted).is_ok(),
+            "one-second separation must be accepted"
+        );
+
+        let equal = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--idle-timeout",
+            "1",
+            "--max-turn-duration",
+            "60",
+            "--mcp-app-capture-timeout",
+            "60",
+        ])
+        .expect("clap should parse equal capture boundary");
+        let error = Config::from_args(equal).expect_err("equal capture and turn caps must fail");
+        assert!(
+            error.to_string().contains(
+                "mcp_app_capture_timeout (60s) must be less than max_turn_duration (60s)"
+            ),
+            "error must name the strict capture timeout invariant: {error}"
+        );
     }
 }
