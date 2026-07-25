@@ -1359,7 +1359,19 @@ pub async fn run_mcp_app_capture_task(
                     .await
                 {
                     Ok(_) => {
-                        agent.state.invalidate(&source);
+                        // A successfully drained ACP cancellation leaves the
+                        // transport synchronized. Ordinary Cancel and Steer
+                        // therefore preserve this channel's session, just as
+                        // a control signal that arrives after normal prompt
+                        // completion does. Rotate and SwitchModel are the
+                        // exceptions: their operator decision requires the
+                        // next channel turn to create a fresh session (with
+                        // the desired model already recorded above).
+                        apply_completed_before_control_signal(
+                            &mut agent.state,
+                            &source,
+                            &signal,
+                        );
                         let usage = agent.acp.take_turn_usage();
                         publish_agent_turn_metric(
                             &ctx,

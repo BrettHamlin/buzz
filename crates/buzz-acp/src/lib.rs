@@ -4998,6 +4998,115 @@ mod error_outcome_emission_tests {
         }
     }
 
+    /// A minimal ACP peer for capture-control regressions. It accepts the
+    /// continuation prompt, waits for its cancellation notification, then
+    /// acknowledges the original prompt as cancelled. This exercises the
+    /// actual capture task and its cleanup drain rather than only its state
+    /// transition helper.
+    async fn capture_control_agent(index: usize) -> OwnedAgent {
+        let script = r#"
+            read -r _prompt
+            read -r _cancel
+            printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"stopReason":"cancelled"}}'
+        "#;
+        OwnedAgent {
+            index,
+            acp: AcpClient::spawn("bash", &["-c".into(), script.into()], &[], false)
+                .await
+                .expect("spawn ACP capture-control peer"),
+            state: Default::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            agent_name: "test".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 1,
+        }
+    }
+
+    fn test_capture(channel_id: Uuid, session_id: String) -> mcp_apps::CaptureContinuation {
+        mcp_apps::CaptureContinuation {
+            context: mcp_apps::CaptureContext {
+                channel_id,
+                session_id,
+                turn_id: "origin-turn".into(),
+            },
+            call_id: "call-1".into(),
+            server: "weather".into(),
+            tool: "get_weather".into(),
+            input: serde_json::json!({"city": "New York"}),
+            result: serde_json::json!({"temperature": 72}),
+            resource_uri: "ui://weather/widget.html".into(),
+        }
+    }
+
+    /// Send a control signal that is already ready when the capture task
+    /// enters its biased select. The prompt arm runs first, installs the
+    /// in-flight prompt, then the actual cleanup path drains the peer's
+    /// cancellation acknowledgement.
+    async fn run_capture_control_task(signal: ControlSignal) -> (PromptResult, Uuid, usize) {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let mut agent = capture_control_agent(0).await;
+        let observer = ObserverHandle::in_process();
+        agent.acp.set_observer(Some(observer.clone()), 0);
+        agent.state.sessions.insert(channel_id, session_id.clone());
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(pool::run_mcp_app_capture_task(
+            agent,
+            test_capture(channel_id, session_id),
+            capture_context(),
+            result_tx,
+            control_rx,
+            "capture-turn".into(),
+        ));
+
+        // Do not rely on scheduler timing: wait until the actual capture
+        // prompt has been written (and is consequently in flight) before
+        // delivering control. The peer cannot complete without that control.
+        let mut prompt_started = false;
+        for _ in 0..100 {
+            prompt_started = observer.snapshot().iter().any(|event| {
+                event.kind == "acp_write" && event.payload["method"] == "session/prompt"
+            });
+            if prompt_started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(prompt_started, "capture prompt must become in-flight");
+
+        // Model the inbound event that triggered Steer at the same point the
+        // main loop would enqueue it: while capture is in flight, before the
+        // control signal reaches the task. The capture result has no batch,
+        // so this event must remain pending for its ordinary follow-up turn.
+        let mut inbound_queue = EventQueue::new(config::DedupMode::Queue);
+        if matches!(signal, ControlSignal::Steer) {
+            let event = EventBuilder::text_note("arrived while capture ran")
+                .sign_with_keys(&Keys::generate())
+                .expect("sign inbound event");
+            assert!(inbound_queue.push(QueuedEvent {
+                channel_id,
+                event,
+                received_at: std::time::Instant::now(),
+                prompt_tag: "test".into(),
+            }));
+        }
+        let queued_inbound_channels = inbound_queue.pending_channels();
+        control_tx
+            .send(signal)
+            .expect("capture task control receiver is live");
+        task.await.expect("capture task does not panic");
+
+        (
+            result_rx.recv().await.expect("capture task result"),
+            channel_id,
+            queued_inbound_channels,
+        )
+    }
+
     fn capture_context() -> Arc<PromptContext> {
         let keys = nostr::Keys::generate();
         Arc::new(PromptContext {
@@ -5127,6 +5236,50 @@ mod error_outcome_emission_tests {
             .map(|event| event.kind)
             .collect();
         assert_eq!(kinds, vec!["turn_started", "turn_completed"]);
+    }
+
+    #[tokio::test]
+    async fn capture_steer_clean_cancel_preserves_session_and_inbound_queue() {
+        let (result, channel_id, queued_inbound_channels) =
+            run_capture_control_task(ControlSignal::Steer).await;
+
+        assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+        assert_eq!(
+            result.agent.state.sessions.get(&channel_id),
+            Some(&"capture-session".to_string()),
+            "a clean Steer cancellation must preserve the synchronized capture session"
+        );
+        assert!(
+            result.batch.is_none(),
+            "a capture has no triggering batch to consume or requeue"
+        );
+
+        assert_eq!(queued_inbound_channels, 1);
+    }
+
+    #[tokio::test]
+    async fn capture_switch_model_clean_cancel_invalidates_session_after_landing_override() {
+        let (result, channel_id, _) =
+            run_capture_control_task(ControlSignal::SwitchModel("gpt-5".into())).await;
+
+        assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "SwitchModel must force the next ordinary turn to create a fresh session"
+        );
+        assert_eq!(result.agent.desired_model.as_deref(), Some("gpt-5"));
+        assert!(result.agent.model_overridden);
+    }
+
+    #[tokio::test]
+    async fn capture_rotate_clean_cancel_invalidates_session() {
+        let (result, channel_id, _) = run_capture_control_task(ControlSignal::Rotate).await;
+
+        assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "Rotate must force the next ordinary turn to create a fresh session"
+        );
     }
 
     #[tokio::test]
