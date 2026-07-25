@@ -927,16 +927,6 @@ impl Config {
             }
         };
 
-        // A capture continuation has a deliberately shorter hard cap than an
-        // ordinary turn. Equality would let the two terminal deadlines race,
-        // making the capture-specific recovery contract nondeterministic.
-        if mcp_app_capture_timeout_secs >= max_turn_duration_secs {
-            return Err(ConfigError::ConfigFile(format!(
-                "mcp_app_capture_timeout ({}s) must be less than max_turn_duration ({}s)",
-                mcp_app_capture_timeout_secs, max_turn_duration_secs
-            )));
-        }
-
         // idle_timeout must be strictly less than max_turn_duration. If idle_timeout
         // >= max_turn_duration, the absolute wall-clock cap would fire before the idle
         // timeout ever could, making idle_timeout a dead letter.
@@ -944,6 +934,16 @@ impl Config {
             return Err(ConfigError::ConfigFile(format!(
                 "idle_timeout ({}s) must be less than max_turn_duration ({}s)",
                 idle_timeout_secs, max_turn_duration_secs
+            )));
+        }
+
+        // When capture is enabled, its continuation cap must be strictly shorter
+        // than the ordinary turn cap. Capture is disabled by default, so its
+        // configured timeout does not constrain unrelated turns.
+        if args.mcp_app_capture && mcp_app_capture_timeout_secs >= max_turn_duration_secs {
+            return Err(ConfigError::ConfigFile(format!(
+                "mcp_app_capture_timeout ({}s) must be less than max_turn_duration ({}s)",
+                mcp_app_capture_timeout_secs, max_turn_duration_secs
             )));
         }
 
@@ -2809,11 +2809,31 @@ channels = "ALL"
     }
 
     #[test]
-    fn mcp_app_capture_timeout_must_be_strictly_less_than_max_turn_duration() {
+    fn mcp_app_capture_disabled_allows_short_turn_at_default_capture_timeout() {
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--idle-timeout",
+            "1",
+            "--max-turn-duration",
+            "60",
+        ])
+        .expect("clap should parse disabled capture configuration");
+
+        assert!(
+            Config::from_args(args).is_ok(),
+            "capture disabled must not reject an otherwise-valid short turn"
+        );
+    }
+
+    #[test]
+    fn mcp_app_capture_enabled_timeout_must_be_strictly_less_than_max_turn_duration() {
         let accepted = CliArgs::try_parse_from([
             "buzz-acp",
             "--private-key",
             TEST_PRIVATE_KEY,
+            "--mcp-app-capture",
             "--idle-timeout",
             "1",
             "--max-turn-duration",
@@ -2831,6 +2851,7 @@ channels = "ALL"
             "buzz-acp",
             "--private-key",
             TEST_PRIVATE_KEY,
+            "--mcp-app-capture",
             "--idle-timeout",
             "1",
             "--max-turn-duration",
@@ -2845,6 +2866,32 @@ channels = "ALL"
                 "mcp_app_capture_timeout (60s) must be less than max_turn_duration (60s)"
             ),
             "error must name the strict capture timeout invariant: {error}"
+        );
+    }
+
+    #[test]
+    fn idle_timeout_error_precedes_enabled_capture_timeout_error() {
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--mcp-app-capture",
+            "--idle-timeout",
+            "60",
+            "--max-turn-duration",
+            "60",
+            "--mcp-app-capture-timeout",
+            "60",
+        ])
+        .expect("clap should parse conflicting timeout configuration");
+        let error = Config::from_args(args)
+            .expect_err("idle timeout equality must fail before the capture timeout check");
+
+        assert!(
+            error
+                .to_string()
+                .contains("idle_timeout (60s) must be less than max_turn_duration (60s)"),
+            "error must name the idle timeout invariant first: {error}"
         );
     }
 }
