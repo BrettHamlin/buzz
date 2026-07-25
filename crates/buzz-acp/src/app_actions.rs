@@ -16,10 +16,10 @@ use serde::Deserialize;
 /// also accepted. The local registry applies a narrower total qualified-name
 /// limit after namespacing; the action harness must also support direct MCP
 /// names, so it retains the underlying 128-byte MCP name limit here.
-const MAX_TOOL_NAME_LEN: usize = 128;
+pub(crate) const MAX_TOOL_NAME_LEN: usize = 128;
 
-const UNTRUSTED_DATA_BEGIN: &str = "----- BEGIN UNTRUSTED MCP APP DATA -----";
-const UNTRUSTED_DATA_END: &str = "----- END UNTRUSTED MCP APP DATA -----";
+pub(crate) const UNTRUSTED_DATA_BEGIN: &str = "----- BEGIN UNTRUSTED MCP APP DATA -----";
+pub(crate) const UNTRUSTED_DATA_END: &str = "----- END UNTRUSTED MCP APP DATA -----";
 
 /// A successfully validated tool-call action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +140,7 @@ fn parse_payload(event: &Event) -> Result<AppAction, AppActionError> {
     })
 }
 
-fn valid_tool_name(name: &str) -> bool {
+pub(crate) fn valid_tool_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_TOOL_NAME_LEN
         && name

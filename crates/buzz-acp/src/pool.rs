@@ -1402,26 +1402,13 @@ pub async fn run_mcp_app_capture_task(
 
     let outcome = match prompt_result {
         Ok(stop_reason) => PromptOutcome::Ok(stop_reason),
-        Err(AcpError::IdleTimeout(_)) => {
-            match agent
-                .acp
-                .cancel_with_cleanup(&session_id, ctx.idle_timeout)
-                .await
-            {
-                Ok(_) => PromptOutcome::Timeout(TimeoutKind::Idle),
-                Err(AcpError::AgentExited) => {
-                    agent.state.invalidate_all();
-                    PromptOutcome::AgentExited
-                }
-                Err(error) => PromptOutcome::Error(error),
-            }
-        }
-        Err(AcpError::HardTimeout { .. }) => {
-            // This is the capture cap, not the normal turn hard cap. A clean
-            // cancellation proves the ACP transport is still synchronized;
-            // invalidate only this partially-cancelled channel session so a
-            // later user turn creates a fresh one without disrupting other
-            // channels that share the healthy agent process.
+        Err(error) if is_mcp_app_capture_deadline(&error) => {
+            // Both the capture's idle clock and its hard cap are bounded by
+            // the same capture contract, not the ordinary channel turn
+            // policy. A clean cancellation proves the ACP transport is still
+            // synchronized; invalidate only this partially-cancelled channel
+            // session so a later user turn creates a fresh one without
+            // disrupting other channels that share the healthy agent process.
             match agent
                 .acp
                 .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
@@ -1473,6 +1460,15 @@ pub async fn run_mcp_app_capture_task(
 /// operator's normal idle timeout is much longer.
 fn effective_capture_idle_timeout(idle_timeout: Duration, capture_cap: Duration) -> Duration {
     idle_timeout.min(capture_cap)
+}
+
+/// A continuation's idle clock is an earlier form of its own bounded capture
+/// deadline, never the ordinary channel idle policy.
+fn is_mcp_app_capture_deadline(error: &AcpError) -> bool {
+    matches!(
+        error,
+        AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. }
+    )
 }
 
 /// Core async function spawned for each prompt.
@@ -4759,6 +4755,17 @@ mod tests {
             Duration::from_secs(2),
             "a shorter normal idle clock remains an earlier safe exit"
         );
+    }
+
+    #[test]
+    fn capture_idle_expiry_is_a_nonfatal_capture_deadline() {
+        assert!(is_mcp_app_capture_deadline(&AcpError::IdleTimeout(
+            Duration::from_secs(5)
+        )));
+        assert!(is_mcp_app_capture_deadline(&AcpError::HardTimeout {
+            silence: Duration::from_secs(5),
+        }));
+        assert!(!is_mcp_app_capture_deadline(&AcpError::AgentExited));
     }
 
     // ── classify_control_cancel_failure ─────────────────────────────────────

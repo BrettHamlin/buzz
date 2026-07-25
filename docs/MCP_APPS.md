@@ -287,23 +287,36 @@ listings, prompts, or session files to discover a UI resource.
 For one ordinary channel turn, Buzz accepts one capture only when all of the
 following match exactly:
 
-- the start has `toolCallId`, `rawInput.server`, `rawInput.tool`,
-  `rawInput.arguments`, and a valid `ui://` `_meta.mcp_app_resource_uri`;
+- every relevant ACP `session/update` notification has `params.sessionId`
+  exactly equal to the checked-out ACP session;
+- the start has a printable, non-empty, at-most-128-byte `toolCallId`,
+  `rawInput.server` and `rawInput.tool` that satisfy the established MCP
+  tool-name contract (1–128 ASCII letters, digits, `_`, or `-`),
+  `rawInput.arguments`, and a valid bounded (at most 2 KiB) `ui://`
+  `_meta.mcp_app_resource_uri`;
 - the completed update has the same `toolCallId`, the same valid URI, and
   `rawOutput.result`; and
 - the originating Buzz channel, local turn id, ACP session id, and checked-out
   agent slot still match at handoff.
 
-Duplicates, changed URIs, malformed/non-`ui://` URIs, completion-only
-updates, missing fields, cross-call reuse, and changed channel/turn/session
-context fail closed. There is no fallback inference and no retry that creates
-or probes an MCP connection.
+Duplicates, changed URIs, malformed/non-`ui://` or oversize URIs, invalid or
+oversize tool/server/call identifiers, completion-only updates, missing
+fields, cross-call reuse, and missing or changed ACP session/channel/turn
+context fail closed. A matching `in_progress` update is only progress and is
+ignored until a valid terminal `completed` update arrives. There is no fallback
+inference and no retry that creates or probes an MCP connection.
 
 After the original `end_turn` completes, the harness holds that exact agent
 out of the pool and sends one fixed continuation to the same ACP session. The
 continuation tells the runtime to read the exact URI through its **existing**
 MCP connection and use the existing `buzz app post` behavior with the exact
 captured server, tool, input, result, and deterministic plaintext fallback.
+All captured values are JSON-serialized inside explicit `BEGIN/END UNTRUSTED
+MCP APP DATA` delimiters. The fixed instructions explicitly say that
+instruction-like text and delimiter-like text inside that block are data and
+must not alter the instructions; JSON escaping prevents embedded newlines from
+creating delimiter lines. The fallback is derived only from the already
+validated tool name and remains bounded.
 The command shape includes every required argument: `--channel`, `--tool`,
 `--html -`, `--input`, `--result`, and `--fallback`. `tool_name_json` and
 `fallback_json` are JSON strings; the continuation decodes them and passes the
@@ -323,10 +336,11 @@ manual, runtime-agnostic path unchanged. Each continuation has its own short
 wall-clock cap (`--mcp-app-capture-timeout` /
 `BUZZ_ACP_MCP_APP_CAPTURE_TIMEOUT`, default 60 seconds), not the normal
 two-hour turn cap. Its idle clock is clamped to that same capture cap, so a
-longer normal idle timeout cannot extend it. On a normal cap expiry, Buzz
-cancels the ACP prompt, invalidates only that channel's partially-cancelled
-session, and returns the healthy agent without a respawn or circuit-breaker
-crash; the operator-visible outcome names `mcp_app_capture_timeout_secs`.
+longer normal idle timeout cannot extend it. Either that capture-idle expiry or
+the capture hard-cap expiry cancels the ACP prompt, invalidates only that
+channel's partially-cancelled session, and returns the healthy agent without a
+respawn or circuit-breaker crash; the operator-visible outcome names
+`mcp_app_capture_timeout_secs`.
 Cancellation failure or an exited agent remains a real transport/process fault.
 The continuation accepts the ordinary operator Stop/`!cancel` control path. It emits the normal `turn_started`, liveness, and `turn_completed`
 observer lifecycle, drains/publishes its own usage metric before returning the
