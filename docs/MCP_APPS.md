@@ -275,6 +275,63 @@ path without a widget-specific user instruction, a scripted CLI-only post, or
 Claude Code/Anthropic credentials. Other runtimes remain manual-fallback only
 unless they independently demonstrate both agent-facing capabilities.
 
+### Structured ACP capture contract (PAR-242, 2026-07-24)
+
+The prior stock-server metadata loss is resolved only for the accepted Codex
+ACP adapter contract: `@agentclientprotocol/codex-acp` must expose the exact
+adapter-provided `_meta.mcp_app_resource_uri` on both its `tool_call` start and
+its `tool_call_update` completion. Buzz consumes **only** that field. It does
+not inspect tool titles, names, normal result text, raw logs, resource
+listings, prompts, or session files to discover a UI resource.
+
+For one ordinary channel turn, Buzz accepts one capture only when all of the
+following match exactly:
+
+- the start has `toolCallId`, `rawInput.server`, `rawInput.tool`,
+  `rawInput.arguments`, and a valid `ui://` `_meta.mcp_app_resource_uri`;
+- the completed update has the same `toolCallId`, the same valid URI, and
+  `rawOutput.result`; and
+- the originating Buzz channel, local turn id, ACP session id, and checked-out
+  agent slot still match at handoff.
+
+Duplicates, changed URIs, malformed/non-`ui://` URIs, completion-only
+updates, missing fields, cross-call reuse, and changed channel/turn/session
+context fail closed. There is no fallback inference and no retry that creates
+or probes an MCP connection.
+
+After the original `end_turn` completes, the harness holds that exact agent
+out of the pool and sends one fixed continuation to the same ACP session. The
+continuation tells the runtime to read the exact URI through its **existing**
+MCP connection and use the existing `buzz app post` behavior with the exact
+captured server, tool, input, result, and deterministic plaintext fallback.
+The command shape includes every required argument: `--channel`, `--tool`,
+`--html -`, `--input`, `--result`, and `--fallback`. It never wraps or enriches
+the stock tool response. Capture is disabled for that continuation, so it
+cannot loop. The base prompt remains the portable manual/capability fallback;
+no provider credential, new MCP client, proxy, or server configuration is
+required.
+
+Harness-side automatic capture is an explicit operator opt-in:
+`--mcp-app-capture` / `BUZZ_ACP_MCP_APP_CAPTURE=true`. It is off by default;
+turning it off is the immediate kill switch for new captures and leaves the
+manual, runtime-agnostic path unchanged. Each continuation has its own short
+wall-clock cap (`--mcp-app-capture-timeout` /
+`BUZZ_ACP_MCP_APP_CAPTURE_TIMEOUT`, default 60 seconds), not the normal
+two-hour turn cap, and it accepts the ordinary operator Stop/`!cancel` control
+path. It emits the normal `turn_started`, liveness, and `turn_completed`
+observer lifecycle, drains/publishes its own usage metric before returning the
+agent, and keeps the channel reservation until it exits. Observer audit data
+records the URI authority next to the captured MCP server name, but Buzz does
+not require them to match: that equality is not established by the protocol.
+
+Required evidence is deterministic ACP update coverage for the positive exact
+pair and every fail-closed case above, including the no-idle-slot handoff
+invariant. A live stock-server smoke still needs to run against the exact
+upstream Codex runtime and adapter candidate; it must prove the runtime makes
+the URI model-visible and the existing session can read that exact resource.
+It must not substitute a fixture, a provider key, or a harness-created MCP
+connection for that evidence.
+
 ## 8. Feature flag
 
 Entry added to `preview-features.json` (root manifest → auto-appears in
