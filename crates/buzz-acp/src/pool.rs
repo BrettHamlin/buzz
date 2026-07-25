@@ -256,6 +256,21 @@ fn apply_completed_before_control_signal(
     }
 }
 
+/// Persist a live model selection before a control signal cancels or requeues
+/// its turn. Both ordinary prompts and MCP App capture continuations use this
+/// transition, so a `status: sent` model selection is never lost to the
+/// continuation's cancellation path.
+fn apply_model_override_from_control_signal(
+    desired_model: &mut Option<String>,
+    model_overridden: &mut bool,
+    control_signal: &ControlSignal,
+) {
+    if let ControlSignal::SwitchModel(model_id) = control_signal {
+        *desired_model = Some(model_id.clone());
+        *model_overridden = true;
+    }
+}
+
 /// Control signal for an in-flight channel turn.
 ///
 /// Not `Copy`: `SwitchModel` carries an owned `String`. Callers must clone when
@@ -1331,6 +1346,11 @@ pub async fn run_mcp_app_capture_task(
         ) => result,
         signal = control_rx => {
             let signal = signal.unwrap_or(ControlSignal::Cancel);
+            apply_model_override_from_control_signal(
+                &mut agent.desired_model,
+                &mut agent.model_overridden,
+                &signal,
+            );
             tracing::info!(channel = %channel_id, ?signal, "cancelling MCP App capture continuation");
             if agent.acp.has_in_flight_prompt() {
                 match agent
@@ -2095,10 +2115,11 @@ pub async fn run_prompt_task(
                     // `desired_model` here means the fresh session created by the
                     // requeued turn (busy) or the next turn (already-completed)
                     // applies the new model. Runtime-only — never persisted.
-                    if let ControlSignal::SwitchModel(ref model_id) = control_signal {
-                        agent.desired_model = Some(model_id.clone());
-                        agent.model_overridden = true;
-                    }
+                    apply_model_override_from_control_signal(
+                        &mut agent.desired_model,
+                        &mut agent.model_overridden,
+                        &control_signal,
+                    );
                     // Control signal received. Guard against Race 1: the turn may
                     // have completed naturally just as cancel fired.
                     if agent.acp.has_in_flight_prompt() {
@@ -4679,6 +4700,40 @@ mod tests {
         // ch_b untouched — the switch is channel-scoped.
         assert_eq!(s.sessions.get(&ch_b).unwrap(), "sess-b");
         assert_eq!(*s.turn_counts.get(&ch_b).unwrap(), 3);
+    }
+
+    #[test]
+    fn capture_switch_model_lands_override_before_cancellation() {
+        let mut desired_model = None;
+        let mut model_overridden = false;
+
+        // This is the transition used by the capture continuation before it
+        // enters its cancellation/requeue handling.
+        apply_model_override_from_control_signal(
+            &mut desired_model,
+            &mut model_overridden,
+            &ControlSignal::SwitchModel("gpt-5".into()),
+        );
+
+        assert_eq!(desired_model.as_deref(), Some("gpt-5"));
+        assert!(model_overridden);
+    }
+
+    #[test]
+    fn capture_cancel_and_steer_do_not_change_model_override() {
+        for signal in [ControlSignal::Cancel, ControlSignal::Steer] {
+            let mut desired_model = Some("configured-model".to_owned());
+            let mut model_overridden = false;
+
+            apply_model_override_from_control_signal(
+                &mut desired_model,
+                &mut model_overridden,
+                &signal,
+            );
+
+            assert_eq!(desired_model.as_deref(), Some("configured-model"));
+            assert!(!model_overridden);
+        }
     }
 
     // ── requeue_cancelled_batch ────────────────────────────────────────────

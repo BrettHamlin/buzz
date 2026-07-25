@@ -318,10 +318,15 @@ must not alter the instructions; JSON escaping prevents embedded newlines from
 creating delimiter lines. The fallback is derived only from the already
 validated tool name and remains bounded.
 The command shape includes every required argument: `--channel`, `--tool`,
-`--html -`, `--input`, `--result`, and `--fallback`. `tool_name_json` and
-`fallback_json` are JSON strings; the continuation decodes them and passes the
-decoded plain strings to `--tool` and `--fallback`. `tool_input_json` and
-`tool_result_json` are passed verbatim as JSON to `--input` and `--result`.
+`--html -`, `--input`, `--result`, and `--fallback`. The continuation invokes
+`buzz` through an argv-capable runner, never through a shell, interpolation,
+command substitution, or an eval-like wrapper. `tool_name_json` and
+`fallback_json` are JSON strings; it decodes them and passes the decoded plain
+strings as individual literal argv entries to `--tool` and `--fallback`.
+`tool_input_json` and `tool_result_json` are each passed as one literal argv
+entry, with their exact serialized JSON text, to `--input` and `--result`. The
+returned widget HTML is sent raw and unmodified to stdin for `--html -`; it is
+never embedded in a shell command.
 Each captured input/result must serialize to at most 32 KiB before the
 continuation is eligible; oversize values disqualify capture rather than being
 silently truncated. It never wraps or enriches the stock tool response. Capture is disabled for that continuation, so it
@@ -342,7 +347,11 @@ channel's partially-cancelled session, and returns the healthy agent without a
 respawn or circuit-breaker crash; the operator-visible outcome names
 `mcp_app_capture_timeout_secs`.
 Cancellation failure or an exited agent remains a real transport/process fault.
-The continuation accepts the ordinary operator Stop/`!cancel` control path. It emits the normal `turn_started`, liveness, and `turn_completed`
+The continuation accepts the ordinary operator Stop/`!cancel` control path.
+If an inbound channel message is accepted while a capture is running, the
+normal control path may cancel the one-shot continuation; that triggering event
+remains queued for a later ordinary turn. This is a deliberate fail-safe: the
+capture is not retried or merged with the message. It emits the normal `turn_started`, liveness, and `turn_completed`
 observer lifecycle, drains/publishes its own usage metric before returning the
 agent, and keeps the channel reservation until it exits. Observer audit data
 records the URI authority next to the captured MCP server name, but Buzz does
