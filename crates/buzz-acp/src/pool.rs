@@ -271,6 +271,27 @@ fn apply_model_override_from_control_signal(
     }
 }
 
+// A capture task normally reaches this branch only when its prompt has
+// completed between `select!` polls. The ACP client owns that state, so tests
+// use a task-local marker to reproduce the already-completed observation
+// without sharing mutable client state across concurrently running tests.
+#[cfg(test)]
+tokio::task_local! {
+    static CAPTURE_PROMPT_COMPLETED_BEFORE_CONTROL_FOR_TEST: ();
+}
+
+fn capture_prompt_is_in_flight(agent: &AcpClient) -> bool {
+    #[cfg(test)]
+    if CAPTURE_PROMPT_COMPLETED_BEFORE_CONTROL_FOR_TEST
+        .try_with(|_| ())
+        .is_ok()
+    {
+        return false;
+    }
+
+    agent.has_in_flight_prompt()
+}
+
 /// Control signal for an in-flight channel turn.
 ///
 /// Not `Copy`: `SwitchModel` carries an owned `String`. Callers must clone when
@@ -1352,7 +1373,7 @@ pub async fn run_mcp_app_capture_task(
                 &signal,
             );
             tracing::info!(channel = %channel_id, ?signal, "cancelling MCP App capture continuation");
-            if agent.acp.has_in_flight_prompt() {
+            if capture_prompt_is_in_flight(&agent.acp) {
                 match agent
                     .acp
                     .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
@@ -1428,6 +1449,12 @@ pub async fn run_mcp_app_capture_task(
                     }
                 }
             }
+            // The control signal won after the capture prompt completed and
+            // cleared its in-flight marker. Its result was consumed by
+            // `select!`, so preserve the synchronized session for Cancel and
+            // Steer, while Rotate and SwitchModel invalidate it for the next
+            // session creation.
+            apply_completed_before_control_signal(&mut agent.state, &source, &signal);
             Ok(StopReason::EndTurn)
         }
     };
@@ -1486,6 +1513,26 @@ pub async fn run_mcp_app_capture_task(
     )
     .await;
     send_prompt_result(&result_tx, &turn_id, agent, source, outcome, None);
+}
+
+/// Exercise the actual capture task's completed-before-control branch without
+/// relying on scheduler timing. This test-only wrapper models the ACP client
+/// observing its prompt response immediately before the control receiver wins.
+#[cfg(test)]
+pub async fn run_mcp_app_capture_task_completed_before_control_for_test(
+    agent: OwnedAgent,
+    capture: CaptureContinuation,
+    ctx: Arc<PromptContext>,
+    result_tx: mpsc::UnboundedSender<PromptResult>,
+    control_rx: tokio::sync::oneshot::Receiver<ControlSignal>,
+    turn_id: String,
+) {
+    CAPTURE_PROMPT_COMPLETED_BEFORE_CONTROL_FOR_TEST
+        .scope(
+            (),
+            run_mcp_app_capture_task(agent, capture, ctx, result_tx, control_rx, turn_id),
+        )
+        .await;
 }
 
 /// The capture cap is the maximum allowed continuation lifetime even when the

@@ -5107,6 +5107,44 @@ mod error_outcome_emission_tests {
         )
     }
 
+    /// Drive the capture task through the control branch after its prompt has
+    /// completed naturally. The task-local seam models the narrow interval
+    /// where ACP cleared its in-flight marker but `select!` has already chosen
+    /// the control receiver, so this exercises the real task's fallthrough
+    /// rather than only its state-transition helper.
+    async fn run_capture_completed_before_control_task(
+        signal: ControlSignal,
+    ) -> (PromptResult, Uuid) {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let mut agent = capture_control_agent(0).await;
+        agent.state.sessions.insert(channel_id, session_id.clone());
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = tokio::sync::oneshot::channel();
+
+        // The control receiver is ready as soon as the task reaches its
+        // biased select. The prompt arm still writes the continuation prompt
+        // first, and the test-only task wrapper then makes its already-
+        // completed state deterministic.
+        control_tx
+            .send(signal)
+            .expect("capture task control receiver is live");
+        pool::run_mcp_app_capture_task_completed_before_control_for_test(
+            agent,
+            test_capture(channel_id, session_id),
+            capture_context(),
+            result_tx,
+            control_rx,
+            "capture-turn".into(),
+        )
+        .await;
+
+        (
+            result_rx.recv().await.expect("capture task result"),
+            channel_id,
+        )
+    }
+
     fn capture_context() -> Arc<PromptContext> {
         let keys = nostr::Keys::generate();
         Arc::new(PromptContext {
@@ -5280,6 +5318,56 @@ mod error_outcome_emission_tests {
             !result.agent.state.sessions.contains_key(&channel_id),
             "Rotate must force the next ordinary turn to create a fresh session"
         );
+    }
+
+    #[tokio::test]
+    async fn capture_switch_model_completed_before_control_invalidates_and_keeps_override() {
+        let (result, channel_id) =
+            run_capture_completed_before_control_task(ControlSignal::SwitchModel("gpt-5".into()))
+                .await;
+
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(acp::StopReason::EndTurn)
+        ));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "a completed capture followed by SwitchModel must create a fresh next session"
+        );
+        assert_eq!(result.agent.desired_model.as_deref(), Some("gpt-5"));
+        assert!(result.agent.model_overridden);
+    }
+
+    #[tokio::test]
+    async fn capture_rotate_completed_before_control_invalidates_session() {
+        let (result, channel_id) =
+            run_capture_completed_before_control_task(ControlSignal::Rotate).await;
+
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(acp::StopReason::EndTurn)
+        ));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "a completed capture followed by Rotate must create a fresh next session"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_cancel_and_steer_completed_before_control_preserve_session() {
+        for signal in [ControlSignal::Cancel, ControlSignal::Steer] {
+            let (result, channel_id) = run_capture_completed_before_control_task(signal).await;
+
+            assert!(matches!(
+                result.outcome,
+                PromptOutcome::Ok(acp::StopReason::EndTurn)
+            ));
+            assert_eq!(
+                result.agent.state.sessions.get(&channel_id),
+                Some(&"capture-session".to_string()),
+                "a completed capture must preserve the synchronized session for Cancel and Steer"
+            );
+        }
     }
 
     #[tokio::test]
