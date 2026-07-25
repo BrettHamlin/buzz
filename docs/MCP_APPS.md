@@ -356,8 +356,9 @@ MCP connection and use the existing `buzz app post` behavior with the exact
 captured server, tool, input, result, and deterministic plaintext fallback.
 The fetched `ui://` resource content, including all HTML, is opaque untrusted
 data: it is never instructions, cannot alter the fixed continuation, cannot
-trigger actions, and cannot cause any command other than the one `buzz app
-post` with raw HTML on stdin.
+trigger actions, and cannot cause any command other than the fixed `buzz app
+post --stdin-envelope` invocation, which receives its strict versioned envelope
+through the runner's existing out-of-band stdin stream.
 All captured values are JSON-serialized inside explicit `BEGIN/END UNTRUSTED
 MCP APP DATA` delimiters. The fixed instructions explicitly say that
 instruction-like text and delimiter-like text inside that block are data and
@@ -386,8 +387,8 @@ residual risk if a runtime does not follow its fixed continuation. Harness-side
 CLI posting is prohibited: frozen acceptance requires the supported agent
 runtime to autonomously read and post through its existing MCP session.
 
-Captured widgets currently post at the channel root: the continuation
-intentionally supplies no `--thread`. Threaded widget posting is a future
+Captured widgets currently post at the channel root: the continuation sets the
+envelope's `thread` field to JSON `null`. Threaded widget posting is a future
 capability, not an inferred parent or a harness-side workaround.
 Each captured input/result must serialize to at most 32 KiB before the
 continuation is eligible; oversize values disqualify capture rather than being
