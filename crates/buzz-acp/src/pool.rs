@@ -433,6 +433,10 @@ pub struct PromptContext {
     pub initial_message: Option<String>,
     pub idle_timeout: Duration,
     pub max_turn_duration: Duration,
+    /// Harness-side automatic capture is an explicit operator opt-in.
+    pub mcp_app_capture_enabled: bool,
+    /// Short wall-clock budget for a one-shot capture continuation.
+    pub mcp_app_capture_timeout: Duration,
     /// Interval between per-turn `turn_liveness` observer pings. `Duration::ZERO`
     /// disables emission. This is the desktop crash-backstop signal — distinct
     /// from `heartbeat_prompt` (agent self-prompting).
@@ -1208,27 +1212,78 @@ fn send_prompt_result(
 pub async fn run_mcp_app_capture_task(
     mut agent: OwnedAgent,
     capture: CaptureContinuation,
-    idle_timeout: Duration,
-    max_turn_duration: Duration,
+    ctx: Arc<PromptContext>,
     result_tx: mpsc::UnboundedSender<PromptResult>,
+    control_rx: tokio::sync::oneshot::Receiver<ControlSignal>,
     turn_id: String,
 ) {
     let channel_id = capture.context.channel_id;
     let session_id = capture.context.session_id.clone();
     let source = PromptSource::Channel(channel_id);
 
+    let turn_started_at = chrono::Utc::now().to_rfc3339();
+    agent.acp.set_observer_context(observer::context_for_turn(
+        Some(channel_id),
+        Some(session_id.clone()),
+        turn_id.clone(),
+        turn_started_at.clone(),
+    ));
+    agent.acp.observe(
+        "turn_started",
+        serde_json::json!({
+            "source": "channel",
+            "continuation": "mcp_app_capture",
+            "originTurnId": capture.context.turn_id,
+        }),
+    );
+    let _turn_guard = TurnCompletionGuard::new(
+        agent.acp.observer_handle(),
+        agent.acp.observer_agent_index(),
+        Some(channel_id),
+        turn_id.clone(),
+    );
+    let liveness_state = Arc::new(Mutex::new(LivenessState {
+        closed: false,
+        session_id: Some(session_id.clone()),
+    }));
+    let liveness_handle = tokio::spawn(run_turn_liveness(
+        agent.acp.observer_handle(),
+        agent.acp.observer_agent_index(),
+        observer::context_for_turn(
+            Some(channel_id),
+            Some(session_id.clone()),
+            turn_id.clone(),
+            turn_started_at,
+        ),
+        ctx.turn_liveness_interval,
+        Arc::clone(&liveness_state),
+    ));
+    let _liveness_guard = LivenessGuard::new(liveness_handle, liveness_state);
+
     if agent.state.sessions.get(&channel_id) != Some(&session_id) {
         // The originating session was rotated or invalidated before the
         // handoff. Do not create a replacement session for a capture.
         agent.acp.clear_mcp_app_capture();
+        // This is an expected handoff race, not a transport fault. The
+        // channel reservation is released normally and the checked-out agent
+        // remains reusable; a later user turn must not inherit an unrelated
+        // respawn or a stale capture usage sample.
+        let usage = agent.acp.take_turn_usage();
+        publish_agent_turn_metric(
+            &ctx,
+            usage,
+            Some(channel_id),
+            &session_id,
+            &turn_id,
+            Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
+        )
+        .await;
         send_prompt_result(
             &result_tx,
             &turn_id,
             agent,
             source,
-            PromptOutcome::Error(AcpError::Protocol(
-                "MCP App capture session no longer matches originating turn".into(),
-            )),
+            PromptOutcome::Ok(StopReason::EndTurn),
             None,
         );
         return;
@@ -1251,25 +1306,96 @@ pub async fn run_mcp_app_capture_task(
             "server": capture.server,
             "tool": capture.tool,
             "resourceUri": capture.resource_uri,
+            "resourceAuthority": capture.resource_authority(),
         }),
     );
 
-    let prompt_result = agent
-        .acp
-        .session_prompt_with_idle_timeout(
+    let prompt = capture.prompt();
+    let prompt_result = tokio::select! {
+        biased;
+        result = agent.acp.session_prompt_with_idle_timeout(
             &session_id,
-            &capture.prompt(),
-            idle_timeout,
-            max_turn_duration,
-        )
-        .await;
+            &prompt,
+            ctx.idle_timeout,
+            ctx.mcp_app_capture_timeout,
+        ) => result,
+        signal = control_rx => {
+            let signal = signal.unwrap_or(ControlSignal::Cancel);
+            tracing::info!(channel = %channel_id, ?signal, "cancelling MCP App capture continuation");
+            if agent.acp.has_in_flight_prompt() {
+                match agent
+                    .acp
+                    .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
+                    .await
+                {
+                    Ok(_) => {
+                        agent.state.invalidate(&source);
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::Cancelled, None);
+                        return;
+                    }
+                    Err(AcpError::CancelDrainTimeout(grace)) => {
+                        agent.state.invalidate_all();
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::CancelDrainTimeout(grace), None);
+                        return;
+                    }
+                    Err(AcpError::AgentExited) => {
+                        agent.state.invalidate_all();
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::AgentExited, None);
+                        return;
+                    }
+                    Err(error) => {
+                        agent.state.invalidate(&source);
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::Error(error), None);
+                        return;
+                    }
+                }
+            }
+            Ok(StopReason::EndTurn)
+        }
+    };
 
     let outcome = match prompt_result {
         Ok(stop_reason) => PromptOutcome::Ok(stop_reason),
         Err(AcpError::IdleTimeout(_)) => {
             match agent
                 .acp
-                .cancel_with_cleanup(&session_id, idle_timeout)
+                .cancel_with_cleanup(&session_id, ctx.idle_timeout)
                 .await
             {
                 Ok(_) => PromptOutcome::Timeout(TimeoutKind::Idle),
@@ -1292,6 +1418,21 @@ pub async fn run_mcp_app_capture_task(
         }
         Err(error) => PromptOutcome::Error(error),
     };
+    let core_stop = match &outcome {
+        PromptOutcome::Ok(stop_reason) => Some(acp_stop_to_core(stop_reason)),
+        PromptOutcome::Cancelled => Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+        _ => Some(buzz_core::agent_turn_metric::StopReason::Error),
+    };
+    let usage = agent.acp.take_turn_usage();
+    publish_agent_turn_metric(
+        &ctx,
+        usage,
+        Some(channel_id),
+        &session_id,
+        &turn_id,
+        core_stop,
+    )
+    .await;
     send_prompt_result(&result_tx, &turn_id, agent, source, outcome, None);
 }
 
@@ -1875,10 +2016,14 @@ pub async fn run_prompt_task(
     // Only ordinary channel turns observe MCP App metadata. Initial messages,
     // heartbeats, and the later capture continuation itself never arm this
     // state, so a continuation cannot recursively schedule another one.
-    if let PromptSource::Channel(channel_id) = &source {
-        agent
-            .acp
-            .begin_mcp_app_capture(*channel_id, session_id.clone(), turn_id.clone());
+    if ctx.mcp_app_capture_enabled {
+        if let PromptSource::Channel(channel_id) = &source {
+            agent
+                .acp
+                .begin_mcp_app_capture(*channel_id, session_id.clone(), turn_id.clone());
+        } else {
+            agent.acp.clear_mcp_app_capture();
+        }
     } else {
         agent.acp.clear_mcp_app_capture();
     }
@@ -5348,6 +5493,8 @@ mod tests {
             initial_message: None,
             idle_timeout: Duration::from_secs(60),
             max_turn_duration: Duration::from_secs(120),
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout: Duration::from_secs(10),
             turn_liveness_interval: Duration::ZERO,
             dedup_mode: DedupMode::Drop,
             system_prompt: None,

@@ -303,10 +303,26 @@ After the original `end_turn` completes, the harness holds that exact agent
 out of the pool and sends one fixed continuation to the same ACP session. The
 continuation tells the runtime to read the exact URI through its **existing**
 MCP connection and use the existing `buzz app post` behavior with the exact
-captured server, tool, input, and result. It never wraps or enriches the stock
-tool response. Capture is disabled for that continuation, so it cannot loop.
-The base prompt remains the portable manual/capability fallback; no provider
-credential, new MCP client, proxy, or server configuration is required.
+captured server, tool, input, result, and deterministic plaintext fallback.
+The command shape includes every required argument: `--channel`, `--tool`,
+`--html -`, `--input`, `--result`, and `--fallback`. It never wraps or enriches
+the stock tool response. Capture is disabled for that continuation, so it
+cannot loop. The base prompt remains the portable manual/capability fallback;
+no provider credential, new MCP client, proxy, or server configuration is
+required.
+
+Harness-side automatic capture is an explicit operator opt-in:
+`--mcp-app-capture` / `BUZZ_ACP_MCP_APP_CAPTURE=true`. It is off by default;
+turning it off is the immediate kill switch for new captures and leaves the
+manual, runtime-agnostic path unchanged. Each continuation has its own short
+wall-clock cap (`--mcp-app-capture-timeout` /
+`BUZZ_ACP_MCP_APP_CAPTURE_TIMEOUT`, default 60 seconds), not the normal
+two-hour turn cap, and it accepts the ordinary operator Stop/`!cancel` control
+path. It emits the normal `turn_started`, liveness, and `turn_completed`
+observer lifecycle, drains/publishes its own usage metric before returning the
+agent, and keeps the channel reservation until it exits. Observer audit data
+records the URI authority next to the captured MCP server name, but Buzz does
+not require them to match: that equality is not established by the protocol.
 
 Required evidence is deterministic ACP update coverage for the positive exact
 pair and every fail-closed case above, including the no-idle-slot handoff

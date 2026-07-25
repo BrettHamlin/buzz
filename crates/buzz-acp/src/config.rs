@@ -30,6 +30,12 @@ pub(crate) const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 /// Override via `--max-turn-duration` / `BUZZ_ACP_MAX_TURN_DURATION`.
 pub(crate) const DEFAULT_MAX_TURN_DURATION_SECS: u64 = 7200;
 
+/// Short absolute wall-clock cap for the one MCP App capture continuation.
+/// This is intentionally independent from the general turn cap: capture only
+/// reads one already-authorized resource and posts it, so it must never occupy
+/// a channel for a normal multi-hour agent turn.
+pub(crate) const DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS: u64 = 60;
+
 /// Upper bound for `max_turn_duration` (7 days). Any higher is operationally
 /// meaningless and risks arithmetic overflow when deriving the in-flight
 /// deadline (`max_turn_duration + IN_FLIGHT_DEADLINE_BUFFER_SECS`).
@@ -270,6 +276,20 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_MAX_TURN_DURATION", default_value_t = DEFAULT_MAX_TURN_DURATION_SECS)]
     pub max_turn_duration: u64,
 
+    /// Enable harness-side MCP App resource capture. Disabled by default so an
+    /// operator can immediately stop automatic continuations without changing
+    /// the desktop preview flag or the portable/manual base-prompt behavior.
+    #[arg(long, env = "BUZZ_ACP_MCP_APP_CAPTURE", default_value_t = false)]
+    pub mcp_app_capture: bool,
+
+    /// Absolute wall-clock cap for a one-shot MCP App capture continuation.
+    #[arg(
+        long,
+        env = "BUZZ_ACP_MCP_APP_CAPTURE_TIMEOUT",
+        default_value_t = DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS
+    )]
+    pub mcp_app_capture_timeout: u64,
+
     /// Deprecated: alias for --idle-timeout. If both set, --idle-timeout wins.
     #[arg(long, env = "BUZZ_ACP_TURN_TIMEOUT", hide = true)]
     pub turn_timeout: Option<u64>,
@@ -491,6 +511,10 @@ pub struct Config {
     pub mcp_command: String,
     pub idle_timeout_secs: u64,
     pub max_turn_duration_secs: u64,
+    /// Operator gate for harness-side automatic MCP App capture.
+    pub mcp_app_capture_enabled: bool,
+    /// Short absolute cap for a one-shot MCP App capture continuation.
+    pub mcp_app_capture_timeout_secs: u64,
     pub agents: u32,
     pub heartbeat_interval_secs: u64,
     /// Seconds between per-turn liveness pings. 0 = disabled. Distinct from
@@ -888,6 +912,21 @@ impl Config {
             }
         };
 
+        let mcp_app_capture_timeout_secs = {
+            let raw = args.mcp_app_capture_timeout;
+            if raw == 0 {
+                tracing::warn!("MCP App capture timeout of 0 is invalid — using 1s minimum");
+                1
+            } else if raw > MAX_TURN_DURATION_CEILING_SECS {
+                return Err(ConfigError::ConfigFile(format!(
+                    "mcp_app_capture_timeout ({}s) exceeds ceiling ({}s / 7 days)",
+                    raw, MAX_TURN_DURATION_CEILING_SECS
+                )));
+            } else {
+                raw
+            }
+        };
+
         // idle_timeout must be strictly less than max_turn_duration. If idle_timeout
         // >= max_turn_duration, the absolute wall-clock cap would fire before the idle
         // timeout ever could, making idle_timeout a dead letter.
@@ -966,6 +1005,8 @@ impl Config {
             mcp_command: args.mcp_command,
             idle_timeout_secs,
             max_turn_duration_secs,
+            mcp_app_capture_enabled: args.mcp_app_capture,
+            mcp_app_capture_timeout_secs,
             agents: args.agents,
             heartbeat_interval_secs: heartbeat_interval,
             turn_liveness_secs,
@@ -1024,7 +1065,7 @@ impl Config {
             format!(" allowed_respond_to=[{}]", modes.join(","))
         };
         format!(
-            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}",
+            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s mcp_app_capture={} mcp_app_capture_timeout={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}",
             self.relay_url,
             self.keys.public_key().to_hex(),
             self.agent_command,
@@ -1032,6 +1073,8 @@ impl Config {
             self.mcp_command,
             self.idle_timeout_secs,
             self.max_turn_duration_secs,
+            self.mcp_app_capture_enabled,
+            self.mcp_app_capture_timeout_secs,
             self.agents,
             self.heartbeat_interval_secs,
             self.subscribe_mode,
@@ -1354,6 +1397,8 @@ mod tests {
             mcp_command: "".into(),
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             max_turn_duration_secs: DEFAULT_MAX_TURN_DURATION_SECS,
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout_secs: DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS,
             agents: 1,
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
@@ -2284,6 +2329,30 @@ channels = "ALL"
         assert!(
             summary.contains(&format!("max_turn={DEFAULT_MAX_TURN_DURATION_SECS}s")),
             "summary should include max_turn: {summary}"
+        );
+        assert!(
+            summary.contains("mcp_app_capture=false"),
+            "automatic MCP App capture must be visibly off by default: {summary}"
+        );
+        assert!(
+            summary.contains(&format!(
+                "mcp_app_capture_timeout={DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS}s"
+            )),
+            "summary should include the independent capture bound: {summary}"
+        );
+    }
+
+    #[test]
+    fn mcp_app_capture_defaults_to_operator_off_with_short_bound() {
+        let config = test_config(SubscribeMode::Mentions);
+        assert!(!config.mcp_app_capture_enabled);
+        assert_eq!(
+            config.mcp_app_capture_timeout_secs,
+            DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS
+        );
+        assert!(
+            config.mcp_app_capture_timeout_secs < DEFAULT_MAX_TURN_DURATION_SECS,
+            "capture must not inherit the general two-hour turn cap"
         );
     }
 

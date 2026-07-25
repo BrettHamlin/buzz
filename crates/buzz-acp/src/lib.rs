@@ -1487,6 +1487,8 @@ async fn tokio_main() -> Result<()> {
         initial_message: config.initial_message.clone(),
         idle_timeout: Duration::from_secs(config.idle_timeout_secs),
         max_turn_duration: Duration::from_secs(config.max_turn_duration_secs),
+        mcp_app_capture_enabled: config.mcp_app_capture_enabled,
+        mcp_app_capture_timeout: Duration::from_secs(config.mcp_app_capture_timeout_secs),
         turn_liveness_interval: Duration::from_secs(config.turn_liveness_secs),
         dedup_mode: config.dedup_mode,
         system_prompt: config.system_prompt.clone(),
@@ -2328,6 +2330,7 @@ async fn tokio_main() -> Result<()> {
                     &mut respawn_tasks,
                     observer.clone(),
                     Some(&ctx.rest_client),
+                    Some(Arc::clone(&ctx)),
                 ) == LoopAction::Exit
                 {
                     break;
@@ -2969,7 +2972,7 @@ fn spawn_failure_notice(
 /// session in that window.
 fn spawn_mcp_app_capture_continuation(
     pool: &mut AgentPool,
-    config: &Config,
+    ctx: Arc<PromptContext>,
     agent: OwnedAgent,
     capture: mcp_apps::CaptureContinuation,
 ) {
@@ -2978,20 +2981,12 @@ fn spawn_mcp_app_capture_continuation(
     let result_tx = pool.result_tx();
     let turn_id = Uuid::new_v4().to_string();
     let task_turn_id = turn_id.clone();
-    let idle_timeout = Duration::from_secs(config.idle_timeout_secs);
-    let max_turn_duration = Duration::from_secs(config.max_turn_duration_secs);
     let session_id = capture.context.session_id.clone();
+    let (control_tx, control_rx) = tokio::sync::oneshot::channel::<ControlSignal>();
 
     let abort_handle = pool.join_set.spawn(async move {
-        pool::run_mcp_app_capture_task(
-            agent,
-            capture,
-            idle_timeout,
-            max_turn_duration,
-            result_tx,
-            task_turn_id,
-        )
-        .await;
+        pool::run_mcp_app_capture_task(agent, capture, ctx, result_tx, control_rx, task_turn_id)
+            .await;
     });
     pool.task_map_mut().insert(
         abort_handle.id(),
@@ -3000,7 +2995,7 @@ fn spawn_mcp_app_capture_continuation(
             channel_id: Some(channel_id),
             turn_id,
             recoverable_batch: None,
-            control_tx: None,
+            control_tx: Some(control_tx),
             steer_tx: None,
         },
     );
@@ -3025,6 +3020,7 @@ fn handle_prompt_result(
     respawn_tasks: &mut tokio::task::JoinSet<()>,
     observer: Option<observer::ObserverHandle>,
     rest_client: Option<&relay::RestClient>,
+    capture_ctx: Option<Arc<PromptContext>>,
 ) -> LoopAction {
     let before = pool.task_map().len();
     let agent_index = result.agent.index;
@@ -3046,7 +3042,7 @@ fn handle_prompt_result(
     // hand off. Every other result clears any partial state and fails closed.
     let capture_continuation = match (&result.source, &result.outcome) {
         (PromptSource::Channel(channel_id), PromptOutcome::Ok(acp::StopReason::EndTurn))
-            if !removed_channels.contains(channel_id) =>
+            if config.mcp_app_capture_enabled && !removed_channels.contains(channel_id) =>
         {
             let session_id = result.agent.state.sessions.get(channel_id).cloned();
             match session_id {
@@ -3170,7 +3166,7 @@ fn handle_prompt_result(
             // same agent/session performs the bound capture. Renew its
             // reservation for the continuation's full turn budget so the
             // queue cannot auto-expire and dispatch this channel concurrently.
-            queue.extend_in_flight_deadline(*ch, config.max_turn_duration_secs);
+            queue.extend_in_flight_deadline(*ch, config.mcp_app_capture_timeout_secs);
         }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
     }
@@ -3238,7 +3234,18 @@ fn handle_prompt_result(
                 "agent_returned"
             );
             if let Some(capture) = capture_continuation {
-                spawn_mcp_app_capture_continuation(pool, config, result.agent, capture);
+                if let Some(ctx) = capture_ctx {
+                    spawn_mcp_app_capture_continuation(pool, ctx, result.agent, capture);
+                } else {
+                    // Unit seams without a runtime context must not silently
+                    // create an unmetered continuation. They also cannot hold
+                    // the channel reservation after returning the agent.
+                    result.agent.acp.clear_mcp_app_capture();
+                    if let PromptSource::Channel(channel_id) = result.source {
+                        queue.mark_complete(channel_id);
+                    }
+                    pool.return_agent(result.agent);
+                }
             } else {
                 pool.return_agent(result.agent);
             }
@@ -4723,6 +4730,8 @@ mod build_mcp_servers_tests {
             mcp_command: "test-mcp-server".into(),
             idle_timeout_secs: config::DEFAULT_IDLE_TIMEOUT_SECS,
             max_turn_duration_secs: config::DEFAULT_MAX_TURN_DURATION_SECS,
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout_secs: config::DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS,
             agents: 1,
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
@@ -4889,6 +4898,8 @@ mod error_outcome_emission_tests {
             mcp_command: "test-mcp-server".into(),
             idle_timeout_secs: config::DEFAULT_IDLE_TIMEOUT_SECS,
             max_turn_duration_secs: config::DEFAULT_MAX_TURN_DURATION_SECS,
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout_secs: config::DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS,
             agents: 1,
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
@@ -4961,6 +4972,40 @@ mod error_outcome_emission_tests {
         }
     }
 
+    fn capture_context() -> Arc<PromptContext> {
+        let keys = nostr::Keys::generate();
+        Arc::new(PromptContext {
+            mcp_servers: vec![],
+            initial_message: None,
+            idle_timeout: Duration::from_secs(30),
+            max_turn_duration: Duration::from_secs(120),
+            mcp_app_capture_enabled: true,
+            mcp_app_capture_timeout: Duration::from_secs(5),
+            turn_liveness_interval: Duration::ZERO,
+            dedup_mode: config::DedupMode::Queue,
+            system_prompt: None,
+            team_instructions: None,
+            heartbeat_prompt: None,
+            base_prompt: None,
+            cwd: ".".into(),
+            rest_client: relay::RestClient {
+                http: reqwest::Client::new(),
+                base_url: "http://127.0.0.1:0".into(),
+                keys: keys.clone(),
+                auth_tag_json: None,
+            },
+            channel_info: std::collections::HashMap::new(),
+            context_message_limit: 0,
+            max_turns_per_session: 0,
+            permission_mode: config::PermissionMode::Default,
+            agent_keys: keys,
+            agent_owner_pubkey: None,
+            memory_enabled: false,
+            harness_name: "test".into(),
+            relay_url: "ws://127.0.0.1:3000".into(),
+        })
+    }
+
     /// The capture continuation must receive the checked-out agent directly:
     /// returning it to an idle slot before spawning would let a concurrent
     /// dispatch claim the agent for another channel and replace the session.
@@ -4986,7 +5031,7 @@ mod error_outcome_emission_tests {
         };
         let mut pool = AgentPool::from_slots(vec![None]);
 
-        spawn_mcp_app_capture_continuation(&mut pool, &test_config(), agent, capture);
+        spawn_mcp_app_capture_continuation(&mut pool, capture_context(), agent, capture);
 
         assert!(
             !pool.any_idle(),
@@ -5000,11 +5045,62 @@ mod error_outcome_emission_tests {
             .expect("capture task registered");
         assert_eq!(task.agent_index, 0);
         assert_eq!(task.channel_id, Some(channel_id));
+        assert!(
+            task.control_tx.is_some(),
+            "capture continuation must remain reachable by the ordinary Stop/!cancel path"
+        );
 
         // The test only proves the synchronous ownership handoff. Abort before
         // the inert test subprocess can consume a prompt, then reap its task.
         pool.join_set.abort_all();
         while pool.join_set.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn capture_session_mismatch_is_non_transport_and_emits_turn_lifecycle() {
+        let channel_id = Uuid::new_v4();
+        let mut agent = dummy_agent(0).await;
+        let observer = ObserverHandle::in_process();
+        agent.acp.set_observer(Some(observer.clone()), 0);
+        // Deliberately do not install the captured session in state: this is
+        // the expected stale-handoff path, not a broken ACP transport.
+        let capture = mcp_apps::CaptureContinuation {
+            context: mcp_apps::CaptureContext {
+                channel_id,
+                session_id: "stale-session".into(),
+                turn_id: "origin-turn".into(),
+            },
+            call_id: "call-1".into(),
+            server: "weather".into(),
+            tool: "get_weather".into(),
+            input: serde_json::json!({}),
+            result: serde_json::json!({}),
+            resource_uri: "ui://weather/widget.html".into(),
+        };
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let (_control_tx, control_rx) = tokio::sync::oneshot::channel();
+
+        pool::run_mcp_app_capture_task(
+            agent,
+            capture,
+            capture_context(),
+            result_tx,
+            control_rx,
+            "capture-turn".into(),
+        )
+        .await;
+
+        let result = result_rx.recv().await.expect("capture result");
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(acp::StopReason::EndTurn)
+        ));
+        let kinds: Vec<_> = observer
+            .snapshot()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(kinds, vec!["turn_started", "turn_completed"]);
     }
 
     #[tokio::test]
@@ -5069,7 +5165,8 @@ mod error_outcome_emission_tests {
                 steer_tx: None,
             },
         );
-        let config = test_config();
+        let mut config = test_config();
+        config.mcp_app_capture_enabled = true;
         let mut heartbeat_in_flight = false;
         let removed_channels = HashSet::new();
         let mut crash_history = vec![SlotCircuit {
@@ -5098,6 +5195,7 @@ mod error_outcome_emission_tests {
             &mut respawn_tasks,
             None,
             None,
+            Some(capture_context()),
         );
 
         let after = queue
@@ -5182,6 +5280,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5348,6 +5447,7 @@ mod error_outcome_emission_tests {
                 &mut respawn_tasks,
                 Some(observer.clone()),
                 None,
+                None,
             );
             let events = observer.snapshot();
             let turn_error = events.iter().find(|e| e.kind == "turn_error").unwrap();
@@ -5436,6 +5536,7 @@ mod error_outcome_emission_tests {
                 &mut crash_history,
                 &respawn_tx,
                 &mut respawn_tasks,
+                None,
                 None,
                 None,
             );
@@ -5543,6 +5644,7 @@ mod error_outcome_emission_tests {
                 &mut respawn_tasks,
                 None,
                 None,
+                None,
             );
             (
                 queue.pending_channels(),
@@ -5633,6 +5735,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5726,6 +5829,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5841,6 +5945,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5973,6 +6078,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
