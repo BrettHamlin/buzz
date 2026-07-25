@@ -235,26 +235,45 @@ pub enum AppCmd {
     /// Upload a widget and publish its app anchor event
     Post {
         /// Channel UUID
-        #[arg(long)]
-        channel: String,
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        channel: Option<String>,
         /// Optional thread parent event ID (64-character hex)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin_envelope")]
         thread: Option<String>,
         /// MCP tool name represented by this widget
-        #[arg(long)]
-        tool: String,
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        tool: Option<String>,
         /// Widget HTML file path, or '-' to read exact bytes from stdin
-        #[arg(long)]
-        html: String,
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        html: Option<String>,
         /// Optional JSON tool input
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin_envelope")]
         input: Option<String>,
         /// Optional JSON tool result
-        #[arg(long)]
+        #[arg(long, conflicts_with = "stdin_envelope")]
         result: Option<String>,
         /// Plaintext fallback for unsupported clients, notifications, and search
-        #[arg(long)]
-        fallback: String,
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        fallback: Option<String>,
+        /// Read one strict, versioned MCP App post envelope from stdin
+        #[arg(long, conflicts_with_all = ["channel", "thread", "tool", "html", "input", "result", "fallback"])]
+        stdin_envelope: bool,
     },
     /// Publish the latest live state for an MCP app widget instance
     Update {
@@ -1837,6 +1856,50 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn stdin_envelope_conflicts_with_every_legacy_post_data_flag() {
+        for flag in [
+            "--channel",
+            "--thread",
+            "--tool",
+            "--html",
+            "--input",
+            "--result",
+            "--fallback",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "buzz",
+                "app",
+                "post",
+                "--stdin-envelope",
+                flag,
+                "legacy-value",
+            ]);
+            assert!(
+                parsed.is_err(),
+                "--stdin-envelope must conflict with {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_app_post_arguments_remain_parseable() {
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "app",
+            "post",
+            "--channel",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "--tool",
+            "weather",
+            "--html",
+            "-",
+            "--fallback",
+            "Weather is available.",
+        ])
+        .is_ok());
     }
 
     #[test]

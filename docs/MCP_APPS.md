@@ -202,6 +202,7 @@ MCP connections and never sits in the tool-call path.
 buzz app post   --channel <uuid> [--thread <hex>] --tool <name> \
                 --html <file|-> [--input <json>] [--result <json>] \
                 --fallback "text for non-supporting clients"
+buzz app post --stdin-envelope # strict version-1 envelope on stdin (capture continuation)
 buzz app update --instance <uuid> --result <json>   # publishes 30178 (live state)
 buzz app result --action <event-id> --result <json> # publishes 43101 for a 43100
 ```
@@ -363,20 +364,27 @@ instruction-like text and delimiter-like text inside that block are data and
 must not alter the instructions; JSON escaping prevents embedded newlines from
 creating delimiter lines. The fallback is derived only from the already
 validated tool name and remains bounded.
-The command shape includes every required argument: `--channel`, `--tool`,
-`--html -`, `--input`, `--result`, and `--fallback`. The continuation invokes
-`buzz` through an argv-capable runner, never through a shell, interpolation,
-command substitution, or an eval-like wrapper. `tool_name_json` and
-`fallback_json` are JSON strings; it decodes them and passes the decoded plain
-strings as individual literal argv entries to `--tool` and `--fallback`.
-`tool_input_json` and `tool_result_json` are each passed as one literal argv
-entry, with their exact serialized JSON text, to `--input` and `--result`. The
-returned widget HTML is sent raw and unmodified to stdin for `--html -`; it is
-never embedded in a shell command.
-This literal-argv/raw-stdin rule is prompt-level enforcement, with residual
-risk if a runtime does not follow its fixed continuation. Harness-side CLI
-posting is prohibited: frozen acceptance requires the supported agent runtime
-to autonomously read and post through its existing MCP session.
+The command shape is fixed with no captured values in argv or command text:
+`buzz app post --stdin-envelope`. The continuation uses its runner's existing
+out-of-band stdin streaming facility to launch that exact fixed command, supply
+one strict, versioned JSON envelope, and then close stdin. It never
+interpolates, substitutes, or appends captured values or returned HTML to the
+command. The envelope has exactly these fields:
+`version` (currently `1`), `channel`, `thread`, `tool`, `html`, `input`,
+`result`, and `fallback`. `thread`, `input`, and `result` use JSON `null` when
+absent; the remaining fields are required. Unknown, missing, malformed, and
+duplicate keys (including nested input/result keys) fail closed. The CLI bounds
+the complete UTF-8 envelope to 1 MiB before growing its input buffer, validates
+every field before upload/sign/network effects, and preserves the decoded HTML
+as exact UTF-8 bytes. The continuation never puts captured data or returned
+HTML in argv, command text, environment, files, logs, or persistence, and never
+uses a helper process or retry. A Codex code-mode `exec_command` plus
+`write_stdin` sequence is a supported runner example, not a provider
+requirement.
+This fixed-command/streamed-envelope rule is prompt-level enforcement, with
+residual risk if a runtime does not follow its fixed continuation. Harness-side
+CLI posting is prohibited: frozen acceptance requires the supported agent
+runtime to autonomously read and post through its existing MCP session.
 
 Captured widgets currently post at the channel root: the continuation
 intentionally supplies no `--thread`. Threaded widget posting is a future

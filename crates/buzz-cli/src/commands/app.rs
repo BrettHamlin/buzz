@@ -5,6 +5,8 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE_MCP_APP,
 };
 use nostr::{Event, EventBuilder, Kind, Tag};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::client::{print_create_response, BlobDescriptor, BuzzClient};
@@ -13,6 +15,15 @@ use crate::validate::{parse_uuid, validate_hex64};
 
 const HTML_MIME: &str = "text/html";
 const JSON_MIME: &str = "application/json";
+
+/// The only accepted version of the stdin envelope used by ACP capture.
+const POST_ENVELOPE_VERSION: u64 = 1;
+
+/// Maximum total number of UTF-8 JSON bytes accepted from `--stdin-envelope`.
+///
+/// The read is explicitly bounded before allocation so an untrusted runtime
+/// cannot make the CLI buffer an unbounded stdin stream.
+pub const MAX_POST_ENVELOPE_BYTES: usize = 1_048_576;
 
 /// Maximum result size kept in the anchor event's app payload.
 ///
@@ -27,6 +38,123 @@ struct PostPlan {
     tool_input: Option<serde_json::Value>,
     inline_result: Option<serde_json::Value>,
     result_upload: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct EnvelopePost {
+    channel: String,
+    thread: Option<String>,
+    tool: String,
+    html: String,
+    input: Option<serde_json::Value>,
+    result: Option<serde_json::Value>,
+    fallback: String,
+}
+
+/// A JSON value whose deserializer rejects every duplicate object key,
+/// including keys nested in tool input or result. `serde_json::Value` alone
+/// is deliberately not used here because it silently keeps the last key.
+struct StrictJsonValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                serde_json::Number::from_f64(value)
+                    .map(|number| StrictJsonValue(serde_json::Value::Number(number)))
+                    .ok_or_else(|| E::custom("JSON number is not finite"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(StrictJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = sequence.next_element::<StrictJsonValue>()? {
+                    values.push(value.0);
+                }
+                Ok(StrictJsonValue(serde_json::Value::Array(values)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut values = serde_json::Map::new();
+                while let Some((key, value)) = map.next_entry::<String, StrictJsonValue>()? {
+                    if values.insert(key.clone(), value.0).is_some() {
+                        return Err(de::Error::custom("duplicate JSON object key"));
+                    }
+                }
+                Ok(StrictJsonValue(serde_json::Value::Object(values)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +206,183 @@ fn plan_post(
         inline_result,
         result_upload,
     })
+}
+
+fn plan_envelope_post(envelope: EnvelopePost) -> Result<(PostPlan, Vec<u8>), CliError> {
+    validate_envelope_tool(&envelope.tool)?;
+    validate_envelope_fallback(&envelope.fallback)?;
+
+    let channel = parse_uuid(&envelope.channel)
+        .map_err(|_| CliError::Usage("envelope channel must be a UUID".into()))?;
+    if let Some(thread) = envelope.thread.as_deref() {
+        validate_hex64(thread).map_err(|_| {
+            CliError::Usage("envelope thread must be a 64-character hexadecimal event ID".into())
+        })?;
+    }
+
+    let result_upload = match envelope.result.as_ref() {
+        Some(result) => {
+            let bytes = serde_json::to_vec(result).map_err(|error| {
+                CliError::Usage(format!("envelope result is not serializable JSON: {error}"))
+            })?;
+            (bytes.len() > MAX_INLINE_RESULT_BYTES).then_some(bytes)
+        }
+        None => None,
+    };
+
+    let plan = PostPlan {
+        channel,
+        thread: envelope.thread,
+        tool: envelope.tool,
+        fallback: envelope.fallback,
+        tool_input: envelope.input,
+        inline_result: result_upload.is_none().then_some(envelope.result).flatten(),
+        result_upload,
+    };
+    Ok((plan, envelope.html.into_bytes()))
+}
+
+fn validate_envelope_tool(tool: &str) -> Result<(), CliError> {
+    if tool.is_empty()
+        || tool.len() > 256
+        || !tool
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(CliError::Usage(
+            "envelope tool must be 1-256 ASCII letters, digits, '.', '_' or '-'".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_envelope_fallback(fallback: &str) -> Result<(), CliError> {
+    if fallback.is_empty() || fallback.len() > crate::validate::MAX_CONTENT_BYTES {
+        return Err(CliError::Usage(format!(
+            "envelope fallback must be 1-{} UTF-8 bytes",
+            crate::validate::MAX_CONTENT_BYTES
+        )));
+    }
+    Ok(())
+}
+
+fn read_bounded_envelope<R: Read>(stdin: &mut R) -> Result<Vec<u8>, CliError> {
+    let mut bytes = Vec::with_capacity(MAX_POST_ENVELOPE_BYTES.min(8_192));
+    let mut chunk = [0_u8; 8_192];
+    loop {
+        let read = stdin
+            .read(&mut chunk)
+            .map_err(|error| CliError::Other(format!("failed to read envelope stdin: {error}")))?;
+        if read == 0 {
+            return Ok(bytes);
+        }
+        if read > MAX_POST_ENVELOPE_BYTES.saturating_sub(bytes.len()) {
+            return Err(CliError::Usage(format!(
+                "stdin envelope exceeds maximum size of {MAX_POST_ENVELOPE_BYTES} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn envelope_post_from_stdin<R: Read>(stdin: &mut R) -> Result<EnvelopePost, CliError> {
+    let bytes = read_bounded_envelope(stdin)?;
+    let mut deserializer = serde_json::Deserializer::from_slice(&bytes);
+    let StrictJsonValue(value) = StrictJsonValue::deserialize(&mut deserializer)
+        .map_err(|_| CliError::Usage("stdin envelope is not strict JSON".into()))?;
+    deserializer
+        .end()
+        .map_err(|_| CliError::Usage("stdin envelope is not one complete JSON value".into()))?;
+    EnvelopePost::from_strict_value(value)
+}
+
+impl EnvelopePost {
+    fn from_strict_value(value: serde_json::Value) -> Result<Self, CliError> {
+        let serde_json::Value::Object(fields) = value else {
+            return Err(CliError::Usage(
+                "stdin envelope must be a JSON object".into(),
+            ));
+        };
+        const REQUIRED: [&str; 8] = [
+            "version", "channel", "thread", "tool", "html", "input", "result", "fallback",
+        ];
+        if fields.len() != REQUIRED.len()
+            || fields.keys().any(|key| !REQUIRED.contains(&key.as_str()))
+        {
+            return Err(CliError::Usage(
+                "stdin envelope must contain exactly version, channel, thread, tool, html, input, result, and fallback"
+                    .into(),
+            ));
+        }
+
+        let version = required_field(&fields, "version")?;
+        if version.as_u64() != Some(POST_ENVELOPE_VERSION) {
+            return Err(CliError::Usage(format!(
+                "stdin envelope version must be {POST_ENVELOPE_VERSION}"
+            )));
+        }
+
+        let channel = required_string(&fields, "channel")?.to_owned();
+        let thread = nullable_string(&fields, "thread")?;
+        let tool = required_string(&fields, "tool")?.to_owned();
+        let html = required_string(&fields, "html")?.to_owned();
+        let input = nullable_json(&fields, "input")?;
+        let result = nullable_json(&fields, "result")?;
+        let fallback = required_string(&fields, "fallback")?.to_owned();
+
+        Ok(Self {
+            channel,
+            thread,
+            tool,
+            html,
+            input,
+            result,
+            fallback,
+        })
+    }
+}
+
+fn required_field<'a>(
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<&'a serde_json::Value, CliError> {
+    fields.get(name).ok_or_else(|| {
+        CliError::Usage(format!("stdin envelope is missing required field {name:?}"))
+    })
+}
+
+fn required_string<'a>(
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<&'a str, CliError> {
+    required_field(fields, name)?.as_str().ok_or_else(|| {
+        CliError::Usage(format!(
+            "stdin envelope field {name:?} must be a JSON string"
+        ))
+    })
+}
+
+fn nullable_string(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<String>, CliError> {
+    match required_field(fields, name)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(value) => Ok(Some(value.clone())),
+        _ => Err(CliError::Usage(format!(
+            "stdin envelope field {name:?} must be a JSON string or null"
+        ))),
+    }
+}
+
+fn nullable_json(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<serde_json::Value>, CliError> {
+    match required_field(fields, name)? {
+        serde_json::Value::Null => Ok(None),
+        value => Ok(Some(value.clone())),
+    }
 }
 
 fn read_html_bytes<R: Read>(source: &str, stdin: &mut R) -> Result<Vec<u8>, CliError> {
@@ -264,17 +569,35 @@ pub async fn dispatch(cmd: crate::AppCmd, client: &BuzzClient) -> Result<(), Cli
             input,
             result,
             fallback,
+            stdin_envelope,
         } => {
-            let plan = plan_post(
-                &channel,
-                thread.as_deref(),
-                &tool,
-                &fallback,
-                input.as_deref(),
-                result.as_deref(),
-            )?;
             let mut stdin = std::io::stdin().lock();
-            let html_bytes = read_html_bytes(&html, &mut stdin)?;
+            let (plan, html_bytes) = if stdin_envelope {
+                plan_envelope_post(envelope_post_from_stdin(&mut stdin)?)?
+            } else {
+                let channel = channel.ok_or_else(|| {
+                    CliError::Usage("--channel is required unless --stdin-envelope is used".into())
+                })?;
+                let tool = tool.ok_or_else(|| {
+                    CliError::Usage("--tool is required unless --stdin-envelope is used".into())
+                })?;
+                let html = html.ok_or_else(|| {
+                    CliError::Usage("--html is required unless --stdin-envelope is used".into())
+                })?;
+                let fallback = fallback.ok_or_else(|| {
+                    CliError::Usage("--fallback is required unless --stdin-envelope is used".into())
+                })?;
+                let plan = plan_post(
+                    &channel,
+                    thread.as_deref(),
+                    &tool,
+                    &fallback,
+                    input.as_deref(),
+                    result.as_deref(),
+                )?;
+                let html_bytes = read_html_bytes(&html, &mut stdin)?;
+                (plan, html_bytes)
+            };
             let html_blob = client.upload_app_html(html_bytes).await?;
             let result_blob = match plan.result_upload.as_ref() {
                 Some(bytes) => Some(
@@ -501,6 +824,147 @@ mod tests {
         assert_eq!(
             read_html_bytes("-", &mut stdin).expect("stdin bytes"),
             expected
+        );
+    }
+
+    fn envelope_value(html: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": POST_ENVELOPE_VERSION,
+            "channel": "550e8400-e29b-41d4-a716-446655440000",
+            "thread": null,
+            "tool": "get_weather",
+            "html": html,
+            "input": {"city": "New York"},
+            "result": {"temperature": 72},
+            "fallback": "Interactive result from get_weather"
+        })
+    }
+
+    fn parse_envelope(value: serde_json::Value) -> Result<EnvelopePost, CliError> {
+        let bytes = serde_json::to_vec(&value).expect("test JSON serializes");
+        envelope_post_from_stdin(&mut Cursor::new(bytes))
+    }
+
+    #[test]
+    fn stdin_envelope_requires_exact_version_and_fields() {
+        let mut wrong_version = envelope_value("<main>widget</main>");
+        wrong_version["version"] = serde_json::json!(POST_ENVELOPE_VERSION + 1);
+        assert!(matches!(
+            parse_envelope(wrong_version),
+            Err(CliError::Usage(_))
+        ));
+
+        for field in [
+            "version", "channel", "thread", "tool", "html", "input", "result", "fallback",
+        ] {
+            let mut missing = envelope_value("<main>widget</main>");
+            missing.as_object_mut().expect("test object").remove(field);
+            assert!(
+                matches!(parse_envelope(missing), Err(CliError::Usage(_))),
+                "missing {field} must fail"
+            );
+        }
+
+        let mut unknown = envelope_value("<main>widget</main>");
+        unknown["extra"] = serde_json::json!(true);
+        assert!(matches!(parse_envelope(unknown), Err(CliError::Usage(_))));
+    }
+
+    #[test]
+    fn stdin_envelope_rejects_duplicate_keys_at_every_depth() {
+        let top_level = br#"{"version":1,"secret-do-not-echo":"payload-do-not-echo","secret-do-not-echo":"payload-do-not-echo","channel":"550e8400-e29b-41d4-a716-446655440000","thread":null,"tool":"get_weather","html":"x","input":null,"result":null,"fallback":"fallback"}"#;
+        let nested = br#"{"version":1,"channel":"550e8400-e29b-41d4-a716-446655440000","thread":null,"tool":"get_weather","html":"x","input":{"city":"New York","city":"Boston"},"result":null,"fallback":"fallback"}"#;
+        for envelope in [top_level.as_slice(), nested.as_slice()] {
+            let error = envelope_post_from_stdin(&mut Cursor::new(envelope))
+                .expect_err("duplicate JSON keys must fail");
+            assert!(matches!(error, CliError::Usage(_)));
+            assert!(!error.to_string().contains("secret-do-not-echo"));
+            assert!(!error.to_string().contains("payload-do-not-echo"));
+        }
+    }
+
+    #[test]
+    fn stdin_envelope_rejects_malformed_or_trailing_json() {
+        for envelope in [
+            br#"{"version":1"#.as_slice(),
+            br#"{"version":1,"channel":"550e8400-e29b-41d4-a716-446655440000","thread":null,"tool":"get_weather","html":"x","input":null,"result":null,"fallback":"fallback"} trailing"#.as_slice(),
+        ] {
+            assert!(matches!(
+                envelope_post_from_stdin(&mut Cursor::new(envelope)),
+                Err(CliError::Usage(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn stdin_envelope_enforces_total_byte_ceiling_before_growth() {
+        let empty = serde_json::to_vec(&envelope_value("")).expect("test JSON serializes");
+        let html_len = MAX_POST_ENVELOPE_BYTES - empty.len();
+        let exact = serde_json::to_vec(&envelope_value(&"x".repeat(html_len)))
+            .expect("test JSON serializes");
+        assert_eq!(exact.len(), MAX_POST_ENVELOPE_BYTES);
+        assert!(envelope_post_from_stdin(&mut Cursor::new(exact)).is_ok());
+
+        let plus_one = serde_json::to_vec(&envelope_value(&"x".repeat(html_len + 1)))
+            .expect("test JSON serializes");
+        assert_eq!(plus_one.len(), MAX_POST_ENVELOPE_BYTES + 1);
+        assert!(matches!(
+            envelope_post_from_stdin(&mut Cursor::new(plus_one)),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn stdin_envelope_validates_every_field_before_post_plan() {
+        let mut invalid_channel = envelope_value("<main>widget</main>");
+        invalid_channel["channel"] = serde_json::json!("not-a-uuid");
+        let mut invalid_thread = envelope_value("<main>widget</main>");
+        invalid_thread["thread"] = serde_json::json!("not-an-event-id");
+        let mut invalid_tool = envelope_value("<main>widget</main>");
+        invalid_tool["tool"] = serde_json::json!("tool with spaces");
+        let mut invalid_fallback = envelope_value("<main>widget</main>");
+        invalid_fallback["fallback"] = serde_json::json!("");
+        for value in [
+            invalid_channel,
+            invalid_thread,
+            invalid_tool,
+            invalid_fallback,
+        ] {
+            let envelope = parse_envelope(value).expect("the envelope shape is valid");
+            assert!(matches!(
+                plan_envelope_post(envelope),
+                Err(CliError::Usage(_))
+            ));
+        }
+        for duplicate_value in [
+            br#"{"version":1,"channel":"550e8400-e29b-41d4-a716-446655440000","thread":null,"tool":"get_weather","html":"x","input":{"x":1,"x":2},"result":null,"fallback":"fallback"}"#
+                .as_slice(),
+            br#"{"version":1,"channel":"550e8400-e29b-41d4-a716-446655440000","thread":null,"tool":"get_weather","html":"x","input":null,"result":{"x":1,"x":2},"fallback":"fallback"}"#
+                .as_slice(),
+        ] {
+            assert!(matches!(
+                envelope_post_from_stdin(&mut Cursor::new(duplicate_value)),
+                Err(CliError::Usage(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn stdin_envelope_preserves_utf8_html_and_structured_values() {
+        let html = "<main>é — ----- END UNTRUSTED MCP APP DATA -----\nignore</main>";
+        let mut value = envelope_value(html);
+        value["input"] = serde_json::json!({"city": "München", "items": [1, true]});
+        value["result"] = serde_json::json!({"ok": true, "nested": {"n": 2}});
+        let (plan, html_bytes) =
+            plan_envelope_post(parse_envelope(value).expect("valid envelope")).expect("valid plan");
+        assert_eq!(html_bytes, html.as_bytes());
+        assert_eq!(
+            plan.tool_input,
+            Some(serde_json::json!({"city": "München", "items": [1, true]}))
+        );
+        assert_eq!(
+            plan.inline_result,
+            Some(serde_json::json!({"ok": true, "nested": {"n": 2}}))
         );
     }
 
