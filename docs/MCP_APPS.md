@@ -262,6 +262,7 @@ handoff.
 |---|---|---|---|
 | Claude Code via `claude-agent-acp` | Unverified for the agent; not available through the ACP report | The runtime is not required for this feature and is not an accepted smoke choice yet | Adapter source evidence in §9.1 shows tool results become text/image ACP blocks and strip `_meta`; the local `claude` binary reported `2.1.218`, but `claude-agent-acp` was not installed and no UI-declaring server was configured. The adapter's reporting behavior cannot establish what the native agent exposes to its model. |
 | Codex via `@agentclientprotocol/codex-acp` 1.1.7 | Verified | Verified autonomous capture runtime | Bounded smoke used the existing Codex/ChatGPT login with `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` explicitly unset and simple mode disabled. On a user turn that asked only for `get_weather`, the agent called `mcp__ui_mcp_server__get_weather`, received `_meta.ui.resourceUri = ui://par233/weather-widget.html`, listed and read that exact resource, then autonomously ran `buzz app post`. It posted kind-40009 `a80faed3e5d5c91910ebbfec4bc06cba67342f61a6d053f622bcea40e6f25733` (instance `7c5b140f-0222-47b3-9142-67213b46dab3`); the fixture and fetched blob both hash to `46c3fc9426a05a4aaa33d26bfd5e7818d0eb18db542e20a7666c9eeaf31c37d8`. Bounded transcript: `/private/tmp/par233-smoke/runtime-agnostic-transcript.md`. |
+| Codex via accepted `@agentclientprotocol/codex-acp` candidate | Adapter-level structured capture is covered deterministically; live stock-server evidence remains required | One same-session, fail-closed continuation only when exact start/completion ACP metadata match | The bounded fixture smoke remains evidence that the runtime can read/post through its existing MCP handoff without provider keys. PAR-242 adds deterministic evidence for `_meta.mcp_app_resource_uri` start/completion binding, duplicate/mismatch rejection, and the no-idle-slot handoff. The accepted PAR-243/this-candidate field contract below is a target, not an observation that supersedes the recorded stock-adapter blocker. A live runtime-agnostic stock smoke must verify the exact upstream runtime/adapter candidate end-to-end. |
 | Goose | Unavailable | Manual fallback only | `command -v goose` failed (`command not found`), so no Goose resource read or capture could be attempted. |
 | Built-in `buzz-agent` | Not supported | Manual fallback only | `McpRegistry` converts MCP results to text/image `ToolResultContent`; `RawContent::ResourceLink` becomes text and `RawContent::Resource` is elided, while tool-result `_meta` is not retained. It exposes no MCP `resources/read` operation. |
 
@@ -270,19 +271,61 @@ the agent may only use `buzz app post --html <file|->` with HTML it already has
 through its normal authorized tools. It must not add a connection, launch a
 helper, or bypass the sandbox/CSP/signer path to obtain a `ui://` resource.
 
-**Empirical autonomous smoke:** the Codex ACP run above proves the base-prompt
+**Empirical autonomous smoke:** the bounded fixture run proves the base-prompt
 path without a widget-specific user instruction, a scripted CLI-only post, or
-Claude Code/Anthropic credentials. Other runtimes remain manual-fallback only
-unless they independently demonstrate both agent-facing capabilities.
+Claude Code/Anthropic credentials. It does not resolve the stock-server
+metadata blocker below. Other runtimes remain manual-fallback only unless they
+independently demonstrate both agent-facing capabilities.
 
-### Structured ACP capture contract (PAR-242, 2026-07-24)
+### Stock-server metadata blocker (PAR-242, 2026-07-24)
 
-The prior stock-server metadata loss is resolved only for the accepted Codex
-ACP adapter contract: `@agentclientprotocol/codex-acp` must expose the exact
-adapter-provided `_meta.mcp_app_resource_uri` on both its `tool_call` start and
-its `tool_call_update` completion. Buzz consumes **only** that field. It does
-not inspect tool titles, names, normal result text, raw logs, resource
-listings, prompts, or session files to discover a UI resource.
+The bounded fixture smoke above returned `_meta.ui.resourceUri` *in its tool
+result*. That does not establish the required stock-server path. The
+unmodified `@modelcontextprotocol/server-basic-react` 1.7.5 `get-time` tool
+declares `ui://get-time/mcp-app.html` on its **tool definition**, while its
+call result contains only the timestamp. The live Codex run therefore exposed
+two separate, unresolved metadata losses:
+
+1. **Codex model-visible tool output:** at `18:42:52.824Z`, the runtime trace
+   recorded an `mcp_tool_call_end` event containing
+   `mcp_app_resource_uri: "ui://get-time/mcp-app.html"`. At `18:42:52.941Z`,
+   the immediately following model-visible `custom_tool_call_output` contained
+   only the timestamp result. The model cannot read or post an exact URI it
+   was never given. (The same loss recurred at `18:44:10.443Z` and
+   `18:44:10.560Z`.)
+2. **ACP host update:** independently, `@agentclientprotocol/codex-acp` 1.1.7
+   drops the field when it maps a Codex `mcpToolCall` to ACP. Its
+   `createMcpToolCallUpdate` (`dist/index.js:22859-22867`) and completion
+   mapping (`:23863-23869`) emit only `{server, tool, arguments, result,
+   error}` through `createMcpRawOutput` (`:22964-22979`). The Buzz ACP client
+   can only receive those reduced `session/update` messages, so it has no
+   authoritative URI to observe.
+
+Buzz must not repair either loss by naming heuristics, a stock-response
+wrapper, or a second MCP connection: each would infer or acquire tool
+metadata outside the agent's existing authorized MCP session. The required
+upstream contracts are therefore:
+
+- the Codex MCP runtime must preserve the exact tool-definition URI as
+  structured metadata in the model-visible tool output; and
+- once that runtime item exposes the field, `codex-acp` must preserve the same
+  exact value in its `mcpToolCall` ACP start and completion updates for host
+  observability.
+
+The second change alone cannot repair the first: ACP updates arrive at the
+harness after the model's tool result has already been formed. This is an
+unresolved external-runtime blocker, not a passed stock-server capture. This
+reproducible evidence remains authoritative until a required live,
+runtime-agnostic stock smoke observes and supersedes it.
+
+### Accepted structured ACP capture target contract (PAR-243/this candidate, 2026-07-24)
+
+PAR-243/this candidate accepts the following target contract; it is not live
+stock-server observation: `@agentclientprotocol/codex-acp` must expose the
+exact adapter-provided `_meta.mcp_app_resource_uri` on both its `tool_call`
+start and its `tool_call_update` completion. Buzz consumes **only** that
+field. It does not inspect tool titles, names, normal result text, raw logs,
+resource listings, prompts, or session files to discover a UI resource.
 
 For one ordinary channel turn, Buzz accepts one capture only when all of the
 following match exactly:
@@ -327,6 +370,14 @@ strings as individual literal argv entries to `--tool` and `--fallback`.
 entry, with their exact serialized JSON text, to `--input` and `--result`. The
 returned widget HTML is sent raw and unmodified to stdin for `--html -`; it is
 never embedded in a shell command.
+This literal-argv/raw-stdin rule is prompt-level enforcement, with residual
+risk if a runtime does not follow its fixed continuation. Harness-side CLI
+posting is prohibited: frozen acceptance requires the supported agent runtime
+to autonomously read and post through its existing MCP session.
+
+Captured widgets currently post at the channel root: the continuation
+intentionally supplies no `--thread`. Threaded widget posting is a future
+capability, not an inferred parent or a harness-side workaround.
 Each captured input/result must serialize to at most 32 KiB before the
 continuation is eligible; oversize values disqualify capture rather than being
 silently truncated. It never wraps or enriches the stock tool response. Capture is disabled for that continuation, so it
