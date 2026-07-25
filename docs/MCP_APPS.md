@@ -305,8 +305,13 @@ continuation tells the runtime to read the exact URI through its **existing**
 MCP connection and use the existing `buzz app post` behavior with the exact
 captured server, tool, input, result, and deterministic plaintext fallback.
 The command shape includes every required argument: `--channel`, `--tool`,
-`--html -`, `--input`, `--result`, and `--fallback`. It never wraps or enriches
-the stock tool response. Capture is disabled for that continuation, so it
+`--html -`, `--input`, `--result`, and `--fallback`. `tool_name_json` and
+`fallback_json` are JSON strings; the continuation decodes them and passes the
+decoded plain strings to `--tool` and `--fallback`. `tool_input_json` and
+`tool_result_json` are passed verbatim as JSON to `--input` and `--result`.
+Each captured input/result must serialize to at most 32 KiB before the
+continuation is eligible; oversize values disqualify capture rather than being
+silently truncated. It never wraps or enriches the stock tool response. Capture is disabled for that continuation, so it
 cannot loop. The base prompt remains the portable manual/capability fallback;
 no provider credential, new MCP client, proxy, or server configuration is
 required.
@@ -317,8 +322,13 @@ turning it off is the immediate kill switch for new captures and leaves the
 manual, runtime-agnostic path unchanged. Each continuation has its own short
 wall-clock cap (`--mcp-app-capture-timeout` /
 `BUZZ_ACP_MCP_APP_CAPTURE_TIMEOUT`, default 60 seconds), not the normal
-two-hour turn cap, and it accepts the ordinary operator Stop/`!cancel` control
-path. It emits the normal `turn_started`, liveness, and `turn_completed`
+two-hour turn cap. Its idle clock is clamped to that same capture cap, so a
+longer normal idle timeout cannot extend it. On a normal cap expiry, Buzz
+cancels the ACP prompt, invalidates only that channel's partially-cancelled
+session, and returns the healthy agent without a respawn or circuit-breaker
+crash; the operator-visible outcome names `mcp_app_capture_timeout_secs`.
+Cancellation failure or an exited agent remains a real transport/process fault.
+The continuation accepts the ordinary operator Stop/`!cancel` control path. It emits the normal `turn_started`, liveness, and `turn_completed`
 observer lifecycle, drains/publishes its own usage metric before returning the
 agent, and keeps the channel reservation until it exits. Observer audit data
 records the URI authority next to the captured MCP server name, but Buzz does

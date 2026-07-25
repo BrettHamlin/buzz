@@ -3139,6 +3139,9 @@ fn handle_prompt_result(
                     PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => {
                         "the turn exceeded the maximum duration".to_string()
                     }
+                    PromptOutcome::McpAppCaptureTimeout(_) => {
+                        "the MCP App capture continuation exceeded its cap".to_string()
+                    }
                     PromptOutcome::AgentExited => "the agent process exited".to_string(),
                     PromptOutcome::Error(e) => format!("{e}"),
                     _ => "repeated failures".to_string(),
@@ -3183,6 +3186,7 @@ fn handle_prompt_result(
         PromptOutcome::Error(_) => "error",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
         PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "hard_timeout",
+        PromptOutcome::McpAppCaptureTimeout(_) => "mcp_app_capture_timeout",
         PromptOutcome::AgentExited => "exited",
         PromptOutcome::Cancelled => "cancelled",
         PromptOutcome::CancelDrainTimeout(_) => "cancel_drain_timeout",
@@ -3355,6 +3359,28 @@ fn handle_prompt_result(
                 pid = harness_pid,
                 "agent_returned (cancelled)"
             );
+            pool.return_agent(result.agent);
+        }
+        // The capture cap is a normal, non-fatal outcome once its ACP prompt
+        // has acknowledged cancellation. `run_mcp_app_capture_task` removed
+        // only the originating channel session before returning this result;
+        // every other session and the agent process remain reusable. Keep this
+        // separate from `Timeout`, whose variants describe ordinary-turn
+        // failures and deliberately respawn the slot.
+        PromptOutcome::McpAppCaptureTimeout(capture_cap) => {
+            tracing::warn!(
+                agent = agent_index,
+                outcome = outcome_label,
+                configured_model = %harness_configured_model,
+                pid = harness_pid,
+                capture_cap = ?capture_cap,
+                "MCP App capture continuation timed out; returning healthy agent"
+            );
+            let message = format!(
+                "MCP App capture continuation exceeded mcp_app_capture_timeout_secs ({}s); it was cancelled and the channel session will be recreated.",
+                capture_cap.as_secs()
+            );
+            emit_turn_error(&message, None);
             pool.return_agent(result.agent);
         }
         PromptOutcome::Error(ref e) => {
@@ -5395,6 +5421,80 @@ mod error_outcome_emission_tests {
             ))
             .await,
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_timeout_is_operator_visible_and_never_respawns_the_agent() {
+        let agent = dummy_agent(0).await;
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_id = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_id,
+            crate::pool::TaskMeta {
+                agent_index: 0,
+                channel_id: Some(Uuid::new_v4()),
+                turn_id: "capture-timeout-turn".to_string(),
+                recoverable_batch: None,
+                control_tx: None,
+                steer_tx: None,
+            },
+        );
+        let mut queue = EventQueue::new(config::DedupMode::Queue);
+        let config = test_config();
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+        let observer = ObserverHandle::in_process();
+
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            PromptResult {
+                agent,
+                source: PromptSource::Channel(Uuid::new_v4()),
+                turn_id: "capture-timeout-turn".to_string(),
+                outcome: PromptOutcome::McpAppCaptureTimeout(std::time::Duration::from_secs(5)),
+                batch: None,
+            },
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            Some(observer.clone()),
+            None,
+            None,
+        );
+
+        assert!(
+            pool.any_idle(),
+            "a cleanly-cancelled capture returns its agent"
+        );
+        assert!(
+            respawn_tasks.is_empty(),
+            "the normal capture cap must not schedule a respawn"
+        );
+        assert!(
+            crash_history[0].crash_times.is_empty(),
+            "the normal capture cap must not enter circuit-breaker crash history"
+        );
+        let error = observer
+            .snapshot()
+            .into_iter()
+            .find(|event| event.kind == "turn_error")
+            .expect("capture timeout must be operator-visible");
+        assert_eq!(error.payload["outcome"], "mcp_app_capture_timeout");
+        assert_eq!(
+            error.payload["error"],
+            "MCP App capture continuation exceeded mcp_app_capture_timeout_secs (5s); it was cancelled and the channel session will be recreated."
         );
     }
 

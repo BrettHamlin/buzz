@@ -409,6 +409,11 @@ pub enum PromptOutcome {
     Error(AcpError),
     AgentExited,
     Timeout(TimeoutKind),
+    /// The bounded, one-shot MCP App capture continuation exceeded its own
+    /// cap. Unlike a normal hard timeout this does not poison the subprocess:
+    /// after a successful ACP cancellation only the capture channel's session
+    /// is discarded, so unrelated channel sessions remain reusable.
+    McpAppCaptureTimeout(Duration),
     /// Intentional cancel via `!cancel` command or interrupt mode.
     /// Agent is healthy — no respawn, no retry penalty.
     Cancelled,
@@ -1311,12 +1316,17 @@ pub async fn run_mcp_app_capture_task(
     );
 
     let prompt = capture.prompt();
+    // A capture continuation's configured cap is authoritative. The ordinary
+    // idle setting can only make it end earlier, never extend it past the
+    // short capture budget.
+    let capture_idle_timeout =
+        effective_capture_idle_timeout(ctx.idle_timeout, ctx.mcp_app_capture_timeout);
     let prompt_result = tokio::select! {
         biased;
         result = agent.acp.session_prompt_with_idle_timeout(
             &session_id,
             &prompt,
-            ctx.idle_timeout,
+            capture_idle_timeout,
             ctx.mcp_app_capture_timeout,
         ) => result,
         signal = control_rx => {
@@ -1406,11 +1416,34 @@ pub async fn run_mcp_app_capture_task(
                 Err(error) => PromptOutcome::Error(error),
             }
         }
-        Err(AcpError::HardTimeout { silence }) => {
-            agent.state.invalidate_all();
-            PromptOutcome::Timeout(TimeoutKind::Hard {
-                recently_active: silence < RECENT_ACTIVITY_WINDOW,
-            })
+        Err(AcpError::HardTimeout { .. }) => {
+            // This is the capture cap, not the normal turn hard cap. A clean
+            // cancellation proves the ACP transport is still synchronized;
+            // invalidate only this partially-cancelled channel session so a
+            // later user turn creates a fresh one without disrupting other
+            // channels that share the healthy agent process.
+            match agent
+                .acp
+                .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
+                .await
+            {
+                Ok(_) => {
+                    agent.state.invalidate(&source);
+                    PromptOutcome::McpAppCaptureTimeout(ctx.mcp_app_capture_timeout)
+                }
+                Err(AcpError::AgentExited) => {
+                    agent.state.invalidate_all();
+                    PromptOutcome::AgentExited
+                }
+                Err(AcpError::CancelDrainTimeout(grace)) => {
+                    agent.state.invalidate_all();
+                    PromptOutcome::CancelDrainTimeout(grace)
+                }
+                Err(error) => {
+                    agent.state.invalidate(&source);
+                    PromptOutcome::Error(error)
+                }
+            }
         }
         Err(AcpError::AgentExited) => {
             agent.state.invalidate_all();
@@ -1434,6 +1467,12 @@ pub async fn run_mcp_app_capture_task(
     )
     .await;
     send_prompt_result(&result_tx, &turn_id, agent, source, outcome, None);
+}
+
+/// The capture cap is the maximum allowed continuation lifetime even when the
+/// operator's normal idle timeout is much longer.
+fn effective_capture_idle_timeout(idle_timeout: Duration, capture_cap: Duration) -> Duration {
+    idle_timeout.min(capture_cap)
 }
 
 /// Core async function spawned for each prompt.
@@ -4708,6 +4747,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn capture_idle_clock_is_clamped_to_capture_cap() {
+        assert_eq!(
+            effective_capture_idle_timeout(Duration::from_secs(30), Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "a capture must never inherit a longer normal idle timeout"
+        );
+        assert_eq!(
+            effective_capture_idle_timeout(Duration::from_secs(2), Duration::from_secs(5)),
+            Duration::from_secs(2),
+            "a shorter normal idle clock remains an earlier safe exit"
+        );
+    }
+
     // ── classify_control_cancel_failure ─────────────────────────────────────
     // Table-driven pin of the single production seam used by the
     // `Err(error)` arm in `run_prompt_task`'s control-cancel branch. Crosses
@@ -4724,6 +4777,7 @@ mod tests {
             PromptOutcome::AgentExited => "AgentExited",
             PromptOutcome::Timeout(TimeoutKind::Idle) => "Timeout(Idle)",
             PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "Timeout(Hard)",
+            PromptOutcome::McpAppCaptureTimeout(_) => "McpAppCaptureTimeout",
             PromptOutcome::CancelDrainTimeout(_) => "CancelDrainTimeout",
             PromptOutcome::Error(_) => "Error",
             PromptOutcome::Cancelled => "Cancelled",
