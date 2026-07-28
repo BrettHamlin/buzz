@@ -33,6 +33,7 @@ use crate::acp::{
     resolve_model_switch_method, AcpClient, AcpError, McpServer, ModelSwitchMethod, StopReason,
 };
 use crate::config::{DedupMode, PermissionMode};
+use crate::mcp_apps::CaptureContinuation;
 use crate::observer;
 use crate::queue::{
     CancelReason, ContextMessage, ConversationContext, FlushBatch, PromptChannelInfo,
@@ -255,6 +256,42 @@ fn apply_completed_before_control_signal(
     }
 }
 
+/// Persist a live model selection before a control signal cancels or requeues
+/// its turn. Both ordinary prompts and MCP App capture continuations use this
+/// transition, so a `status: sent` model selection is never lost to the
+/// continuation's cancellation path.
+fn apply_model_override_from_control_signal(
+    desired_model: &mut Option<String>,
+    model_overridden: &mut bool,
+    control_signal: &ControlSignal,
+) {
+    if let ControlSignal::SwitchModel(model_id) = control_signal {
+        *desired_model = Some(model_id.clone());
+        *model_overridden = true;
+    }
+}
+
+// A capture task normally reaches this branch only when its prompt has
+// completed between `select!` polls. The ACP client owns that state, so tests
+// use a task-local marker to reproduce the already-completed observation
+// without sharing mutable client state across concurrently running tests.
+#[cfg(test)]
+tokio::task_local! {
+    static CAPTURE_PROMPT_COMPLETED_BEFORE_CONTROL_FOR_TEST: ();
+}
+
+fn capture_prompt_is_in_flight(agent: &AcpClient) -> bool {
+    #[cfg(test)]
+    if CAPTURE_PROMPT_COMPLETED_BEFORE_CONTROL_FOR_TEST
+        .try_with(|_| ())
+        .is_ok()
+    {
+        return false;
+    }
+
+    agent.has_in_flight_prompt()
+}
+
 /// Control signal for an in-flight channel turn.
 ///
 /// Not `Copy`: `SwitchModel` carries an owned `String`. Callers must clone when
@@ -408,6 +445,11 @@ pub enum PromptOutcome {
     Error(AcpError),
     AgentExited,
     Timeout(TimeoutKind),
+    /// The bounded, one-shot MCP App capture continuation exceeded its own
+    /// cap. Unlike a normal hard timeout this does not poison the subprocess:
+    /// after a successful ACP cancellation only the capture channel's session
+    /// is discarded, so unrelated channel sessions remain reusable.
+    McpAppCaptureTimeout(Duration),
     /// Intentional cancel via `!cancel` command or interrupt mode.
     /// Agent is healthy — no respawn, no retry penalty.
     Cancelled,
@@ -432,6 +474,10 @@ pub struct PromptContext {
     pub initial_message: Option<String>,
     pub idle_timeout: Duration,
     pub max_turn_duration: Duration,
+    /// Harness-side automatic capture is an explicit operator opt-in.
+    pub mcp_app_capture_enabled: bool,
+    /// Short wall-clock budget for a one-shot capture continuation.
+    pub mcp_app_capture_timeout: Duration,
     /// Interval between per-turn `turn_liveness` observer pings. `Duration::ZERO`
     /// disables emission. This is the desktop crash-backstop signal — distinct
     /// from `heartbeat_prompt` (agent self-prompting).
@@ -1198,6 +1244,306 @@ fn send_prompt_result(
     });
 }
 
+/// Run the one allowed MCP App capture continuation without returning the
+/// agent to the pool in between. The caller has already verified that this
+/// `OwnedAgent` still owns `capture.context.session_id` for the channel.
+///
+/// This deliberately bypasses the event queue: it is not a relay event and
+/// must not be merged with, replayed as, or mistaken for a user turn.
+pub async fn run_mcp_app_capture_task(
+    mut agent: OwnedAgent,
+    capture: CaptureContinuation,
+    ctx: Arc<PromptContext>,
+    result_tx: mpsc::UnboundedSender<PromptResult>,
+    control_rx: tokio::sync::oneshot::Receiver<ControlSignal>,
+    turn_id: String,
+) {
+    let channel_id = capture.context.channel_id;
+    let session_id = capture.context.session_id.clone();
+    let source = PromptSource::Channel(channel_id);
+
+    let turn_started_at = chrono::Utc::now().to_rfc3339();
+    agent.acp.set_observer_context(observer::context_for_turn(
+        Some(channel_id),
+        Some(session_id.clone()),
+        turn_id.clone(),
+        turn_started_at.clone(),
+    ));
+    agent.acp.observe(
+        "turn_started",
+        serde_json::json!({
+            "source": "channel",
+            "continuation": "mcp_app_capture",
+            "originTurnId": capture.context.turn_id,
+        }),
+    );
+    let _turn_guard = TurnCompletionGuard::new(
+        agent.acp.observer_handle(),
+        agent.acp.observer_agent_index(),
+        Some(channel_id),
+        turn_id.clone(),
+    );
+    let liveness_state = Arc::new(Mutex::new(LivenessState {
+        closed: false,
+        session_id: Some(session_id.clone()),
+    }));
+    let liveness_handle = tokio::spawn(run_turn_liveness(
+        agent.acp.observer_handle(),
+        agent.acp.observer_agent_index(),
+        observer::context_for_turn(
+            Some(channel_id),
+            Some(session_id.clone()),
+            turn_id.clone(),
+            turn_started_at,
+        ),
+        ctx.turn_liveness_interval,
+        Arc::clone(&liveness_state),
+    ));
+    let _liveness_guard = LivenessGuard::new(liveness_handle, liveness_state);
+
+    if agent.state.sessions.get(&channel_id) != Some(&session_id) {
+        // The originating session was rotated or invalidated before the
+        // handoff. Do not create a replacement session for a capture.
+        agent.acp.clear_mcp_app_capture();
+        // This is an expected handoff race, not a transport fault. The
+        // channel reservation is released normally and the checked-out agent
+        // remains reusable; a later user turn must not inherit an unrelated
+        // respawn or a stale capture usage sample.
+        let usage = agent.acp.take_turn_usage();
+        publish_agent_turn_metric(
+            &ctx,
+            usage,
+            Some(channel_id),
+            &session_id,
+            &turn_id,
+            Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
+        )
+        .await;
+        send_prompt_result(
+            &result_tx,
+            &turn_id,
+            agent,
+            source,
+            PromptOutcome::Ok(StopReason::EndTurn),
+            None,
+        );
+        return;
+    }
+
+    // The continuation is one-shot. Metadata produced while it runs is never
+    // eligible to schedule another continuation.
+    agent.acp.clear_mcp_app_capture();
+    agent.acp.set_observer_context(observer::context_for_turn(
+        Some(channel_id),
+        Some(session_id.clone()),
+        turn_id.clone(),
+        chrono::Utc::now().to_rfc3339(),
+    ));
+    agent.acp.observe(
+        "mcp_app_capture_started",
+        serde_json::json!({
+            "originTurnId": capture.context.turn_id,
+            "toolCallId": capture.call_id,
+            "server": capture.server,
+            "tool": capture.tool,
+            "resourceUri": capture.resource_uri,
+            "resourceAuthority": capture.resource_authority(),
+        }),
+    );
+
+    let prompt = capture.prompt();
+    // A capture continuation's configured cap is authoritative. The ordinary
+    // idle setting can only make it end earlier, never extend it past the
+    // short capture budget.
+    let capture_idle_timeout =
+        effective_capture_idle_timeout(ctx.idle_timeout, ctx.mcp_app_capture_timeout);
+    let prompt_result = tokio::select! {
+        biased;
+        result = agent.acp.session_prompt_with_idle_timeout(
+            &session_id,
+            &prompt,
+            capture_idle_timeout,
+            ctx.mcp_app_capture_timeout,
+        ) => result,
+        signal = control_rx => {
+            let signal = signal.unwrap_or(ControlSignal::Cancel);
+            apply_model_override_from_control_signal(
+                &mut agent.desired_model,
+                &mut agent.model_overridden,
+                &signal,
+            );
+            tracing::info!(channel = %channel_id, ?signal, "cancelling MCP App capture continuation");
+            if capture_prompt_is_in_flight(&agent.acp) {
+                match agent
+                    .acp
+                    .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
+                    .await
+                {
+                    Ok(_) => {
+                        // A clean cancellation synchronizes the transport,
+                        // but it does not prove the semantic session is safe
+                        // to reuse after an interrupted continuation. Match
+                        // ordinary prompt cancellation: invalidate this
+                        // channel for every control signal while leaving any
+                        // independently queued inbound event intact.
+                        agent.state.invalidate(&source);
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::Cancelled, None);
+                        return;
+                    }
+                    Err(AcpError::CancelDrainTimeout(grace)) => {
+                        agent.state.invalidate_all();
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::CancelDrainTimeout(grace), None);
+                        return;
+                    }
+                    Err(AcpError::AgentExited) => {
+                        agent.state.invalidate_all();
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::AgentExited, None);
+                        return;
+                    }
+                    Err(error) => {
+                        agent.state.invalidate(&source);
+                        let usage = agent.acp.take_turn_usage();
+                        publish_agent_turn_metric(
+                            &ctx,
+                            usage,
+                            Some(channel_id),
+                            &session_id,
+                            &turn_id,
+                            Some(buzz_core::agent_turn_metric::StopReason::Error),
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, PromptOutcome::Error(error), None);
+                        return;
+                    }
+                }
+            }
+            // The control signal won after the capture prompt completed and
+            // cleared its in-flight marker. Its result was consumed by
+            // `select!`, so preserve the synchronized session for Cancel and
+            // Steer, while Rotate and SwitchModel invalidate it for the next
+            // session creation.
+            apply_completed_before_control_signal(&mut agent.state, &source, &signal);
+            Ok(StopReason::EndTurn)
+        }
+    };
+
+    let outcome = match prompt_result {
+        Ok(stop_reason) => PromptOutcome::Ok(stop_reason),
+        Err(error) if is_mcp_app_capture_deadline(&error) => {
+            // Both the capture's idle clock and its hard cap are bounded by
+            // the same capture contract, not the ordinary channel turn
+            // policy. A clean cancellation proves the ACP transport is still
+            // synchronized; invalidate only this partially-cancelled channel
+            // session so a later user turn creates a fresh one without
+            // disrupting other channels that share the healthy agent process.
+            match agent
+                .acp
+                .cancel_with_cleanup_grace(&session_id, CONTROL_CANCEL_GRACE)
+                .await
+            {
+                Ok(_) => {
+                    agent.state.invalidate(&source);
+                    PromptOutcome::McpAppCaptureTimeout(ctx.mcp_app_capture_timeout)
+                }
+                Err(AcpError::AgentExited) => {
+                    agent.state.invalidate_all();
+                    PromptOutcome::AgentExited
+                }
+                Err(AcpError::CancelDrainTimeout(grace)) => {
+                    agent.state.invalidate_all();
+                    PromptOutcome::CancelDrainTimeout(grace)
+                }
+                Err(error) => {
+                    agent.state.invalidate(&source);
+                    PromptOutcome::Error(error)
+                }
+            }
+        }
+        Err(AcpError::AgentExited) => {
+            agent.state.invalidate_all();
+            PromptOutcome::AgentExited
+        }
+        Err(error) => PromptOutcome::Error(error),
+    };
+    let core_stop = match &outcome {
+        PromptOutcome::Ok(stop_reason) => Some(acp_stop_to_core(stop_reason)),
+        PromptOutcome::Cancelled => Some(buzz_core::agent_turn_metric::StopReason::Cancelled),
+        _ => Some(buzz_core::agent_turn_metric::StopReason::Error),
+    };
+    let usage = agent.acp.take_turn_usage();
+    publish_agent_turn_metric(
+        &ctx,
+        usage,
+        Some(channel_id),
+        &session_id,
+        &turn_id,
+        core_stop,
+    )
+    .await;
+    send_prompt_result(&result_tx, &turn_id, agent, source, outcome, None);
+}
+
+/// Exercise the actual capture task's completed-before-control branch without
+/// relying on scheduler timing. This test-only wrapper models the ACP client
+/// observing its prompt response immediately before the control receiver wins.
+#[cfg(test)]
+pub async fn run_mcp_app_capture_task_completed_before_control_for_test(
+    agent: OwnedAgent,
+    capture: CaptureContinuation,
+    ctx: Arc<PromptContext>,
+    result_tx: mpsc::UnboundedSender<PromptResult>,
+    control_rx: tokio::sync::oneshot::Receiver<ControlSignal>,
+    turn_id: String,
+) {
+    CAPTURE_PROMPT_COMPLETED_BEFORE_CONTROL_FOR_TEST
+        .scope(
+            (),
+            run_mcp_app_capture_task(agent, capture, ctx, result_tx, control_rx, turn_id),
+        )
+        .await;
+}
+
+/// The capture cap is the maximum allowed continuation lifetime even when the
+/// operator's normal idle timeout is much longer.
+fn effective_capture_idle_timeout(idle_timeout: Duration, capture_cap: Duration) -> Duration {
+    idle_timeout.min(capture_cap)
+}
+
+/// A continuation's idle clock is an earlier form of its own bounded capture
+/// deadline, never the ordinary channel idle policy.
+fn is_mcp_app_capture_deadline(error: &AcpError) -> bool {
+    matches!(
+        error,
+        AcpError::IdleTimeout(_) | AcpError::HardTimeout { .. }
+    )
+}
+
 /// Core async function spawned for each prompt.
 ///
 /// Lifecycle:
@@ -1775,6 +2121,21 @@ pub async fn run_prompt_task(
         None => prompt_sections.iter().map(String::as_str).collect(),
     };
 
+    // Only ordinary channel turns observe MCP App metadata. Initial messages,
+    // heartbeats, and the later capture continuation itself never arm this
+    // state, so a continuation cannot recursively schedule another one.
+    if ctx.mcp_app_capture_enabled {
+        if let PromptSource::Channel(channel_id) = &source {
+            agent
+                .acp
+                .begin_mcp_app_capture(*channel_id, session_id.clone(), turn_id.clone());
+        } else {
+            agent.acp.clear_mcp_app_capture();
+        }
+    } else {
+        agent.acp.clear_mcp_app_capture();
+    }
+
     // When control_rx is Some (channel tasks), wrap the prompt in select! so
     // the main loop can cancel, interrupt, or rotate it. Heartbeats
     // (control_rx=None) take the simple await path — they are not controllable.
@@ -1807,10 +2168,11 @@ pub async fn run_prompt_task(
                     // `desired_model` here means the fresh session created by the
                     // requeued turn (busy) or the next turn (already-completed)
                     // applies the new model. Runtime-only — never persisted.
-                    if let ControlSignal::SwitchModel(ref model_id) = control_signal {
-                        agent.desired_model = Some(model_id.clone());
-                        agent.model_overridden = true;
-                    }
+                    apply_model_override_from_control_signal(
+                        &mut agent.desired_model,
+                        &mut agent.model_overridden,
+                        &control_signal,
+                    );
                     // Control signal received. Guard against Race 1: the turn may
                     // have completed naturally just as cancel fired.
                     if agent.acp.has_in_flight_prompt() {
@@ -4393,6 +4755,40 @@ mod tests {
         assert_eq!(*s.turn_counts.get(&ch_b).unwrap(), 3);
     }
 
+    #[test]
+    fn capture_switch_model_lands_override_before_cancellation() {
+        let mut desired_model = None;
+        let mut model_overridden = false;
+
+        // This is the transition used by the capture continuation before it
+        // enters its cancellation/requeue handling.
+        apply_model_override_from_control_signal(
+            &mut desired_model,
+            &mut model_overridden,
+            &ControlSignal::SwitchModel("gpt-5".into()),
+        );
+
+        assert_eq!(desired_model.as_deref(), Some("gpt-5"));
+        assert!(model_overridden);
+    }
+
+    #[test]
+    fn capture_cancel_and_steer_do_not_change_model_override() {
+        for signal in [ControlSignal::Cancel, ControlSignal::Steer] {
+            let mut desired_model = Some("configured-model".to_owned());
+            let mut model_overridden = false;
+
+            apply_model_override_from_control_signal(
+                &mut desired_model,
+                &mut model_overridden,
+                &signal,
+            );
+
+            assert_eq!(desired_model.as_deref(), Some("configured-model"));
+            assert!(!model_overridden);
+        }
+    }
+
     // ── requeue_cancelled_batch ────────────────────────────────────────────
     // Table-driven pin of the `ControlSignal` → `CancelReason` ownership that
     // decides whether a cancel-drain-expiry batch is merged into the next
@@ -4455,6 +4851,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn capture_idle_clock_is_clamped_to_capture_cap() {
+        assert_eq!(
+            effective_capture_idle_timeout(Duration::from_secs(30), Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "a capture must never inherit a longer normal idle timeout"
+        );
+        assert_eq!(
+            effective_capture_idle_timeout(Duration::from_secs(2), Duration::from_secs(5)),
+            Duration::from_secs(2),
+            "a shorter normal idle clock remains an earlier safe exit"
+        );
+    }
+
+    #[test]
+    fn capture_idle_expiry_is_a_nonfatal_capture_deadline() {
+        assert!(is_mcp_app_capture_deadline(&AcpError::IdleTimeout(
+            Duration::from_secs(5)
+        )));
+        assert!(is_mcp_app_capture_deadline(&AcpError::HardTimeout {
+            silence: Duration::from_secs(5),
+        }));
+        assert!(!is_mcp_app_capture_deadline(&AcpError::AgentExited));
+    }
+
     // ── classify_control_cancel_failure ─────────────────────────────────────
     // Table-driven pin of the single production seam used by the
     // `Err(error)` arm in `run_prompt_task`'s control-cancel branch. Crosses
@@ -4471,6 +4892,7 @@ mod tests {
             PromptOutcome::AgentExited => "AgentExited",
             PromptOutcome::Timeout(TimeoutKind::Idle) => "Timeout(Idle)",
             PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "Timeout(Hard)",
+            PromptOutcome::McpAppCaptureTimeout(_) => "McpAppCaptureTimeout",
             PromptOutcome::CancelDrainTimeout(_) => "CancelDrainTimeout",
             PromptOutcome::Error(_) => "Error",
             PromptOutcome::Cancelled => "Cancelled",
@@ -5240,6 +5662,8 @@ mod tests {
             initial_message: None,
             idle_timeout: Duration::from_secs(60),
             max_turn_duration: Duration::from_secs(120),
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout: Duration::from_secs(10),
             turn_liveness_interval: Duration::ZERO,
             dedup_mode: DedupMode::Drop,
             system_prompt: None,
