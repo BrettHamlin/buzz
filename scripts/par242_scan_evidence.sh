@@ -39,7 +39,9 @@ case "$credential_status" in
   *) fail "failed to scan evidence for credentials: $credential_hits" ;;
 esac
 
-node --input-type=module -- "$evidence_dir" <<'NODE'
+# `-` selects stdin as the module entrypoint; the evidence directory remains
+# process.argv[2] after Node's executable and stdin-entrypoint argv entries.
+node --input-type=module - "$evidence_dir" <<'NODE'
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
