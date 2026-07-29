@@ -1,9 +1,11 @@
 #![deny(unsafe_code)]
 
 mod acp;
+mod app_actions;
 mod config;
 mod engram_fetch;
 mod filter;
+mod mcp_apps;
 mod observer;
 mod pool;
 mod pool_lifecycle;
@@ -1456,6 +1458,7 @@ async fn tokio_main() -> Result<()> {
     let dedup_mode = config.dedup_mode;
     let mut queue =
         EventQueue::new(dedup_mode).with_in_flight_deadline(config.max_turn_duration_secs);
+    let mut action_dedup = app_actions::ActionDedup::new();
 
     // Online means the harness can receive work, not merely that its socket is
     // connected. Publishing after channel subscriptions gives desktop callers
@@ -1484,6 +1487,8 @@ async fn tokio_main() -> Result<()> {
         initial_message: config.initial_message.clone(),
         idle_timeout: Duration::from_secs(config.idle_timeout_secs),
         max_turn_duration: Duration::from_secs(config.max_turn_duration_secs),
+        mcp_app_capture_enabled: config.mcp_app_capture_enabled,
+        mcp_app_capture_timeout: Duration::from_secs(config.mcp_app_capture_timeout_secs),
         turn_liveness_interval: Duration::from_secs(config.turn_liveness_secs),
         dedup_mode: config.dedup_mode,
         system_prompt: config.system_prompt.clone(),
@@ -2128,6 +2133,15 @@ async fn tokio_main() -> Result<()> {
                             // buzz_event.event (needed for mode gate below).
                             let author_hex = buzz_event.event.pubkey.to_hex();
                             let event_id_hex = buzz_event.event.id.to_hex();
+                            let is_app_action = app_actions::is_app_action(&buzz_event.event);
+                            if is_app_action && action_dedup.contains(&event_id_hex) {
+                                tracing::warn!(
+                                    action_id = %event_id_hex,
+                                    channel_id = %buzz_event.channel_id,
+                                    "duplicate MCP App action ignored"
+                                );
+                                continue;
+                            }
                             // Clone for the non-cancelling steer fork, which
                             // needs the event to render the steer body. The
                             // clone is unconditional because we don't know
@@ -2152,6 +2166,10 @@ async fn tokio_main() -> Result<()> {
                             // guard's cleanup may race with this add, leaving a
                             // cosmetic stale 👀. Acceptable — see ReactionGuard docs.
                             if accepted {
+                                if is_app_action {
+                                    let inserted = action_dedup.insert_if_new(event_id_hex.clone());
+                                    debug_assert!(inserted, "MCP App action was checked before queueing");
+                                }
                                 let rc = ctx.rest_client.clone();
                                 let eid = event_id_hex.clone();
                                 tokio::spawn(async move {
@@ -2312,6 +2330,7 @@ async fn tokio_main() -> Result<()> {
                     &mut respawn_tasks,
                     observer.clone(),
                     Some(&ctx.rest_client),
+                    Some(Arc::clone(&ctx)),
                 ) == LoopAction::Exit
                 {
                     break;
@@ -2946,6 +2965,48 @@ fn spawn_failure_notice(
     }
 }
 
+/// Atomically hand a completed channel turn's agent to its one allowed MCP
+/// App capture continuation. The agent is moved directly into the new task;
+/// it is never returned to an idle pool slot between the originating turn and
+/// the continuation, so a different channel cannot claim or replace its ACP
+/// session in that window.
+fn spawn_mcp_app_capture_continuation(
+    pool: &mut AgentPool,
+    ctx: Arc<PromptContext>,
+    agent: OwnedAgent,
+    capture: mcp_apps::CaptureContinuation,
+) {
+    let agent_index = agent.index;
+    let channel_id = capture.context.channel_id;
+    let result_tx = pool.result_tx();
+    let turn_id = Uuid::new_v4().to_string();
+    let task_turn_id = turn_id.clone();
+    let session_id = capture.context.session_id.clone();
+    let (control_tx, control_rx) = tokio::sync::oneshot::channel::<ControlSignal>();
+
+    let abort_handle = pool.join_set.spawn(async move {
+        pool::run_mcp_app_capture_task(agent, capture, ctx, result_tx, control_rx, task_turn_id)
+            .await;
+    });
+    pool.task_map_mut().insert(
+        abort_handle.id(),
+        pool::TaskMeta {
+            agent_index,
+            channel_id: Some(channel_id),
+            turn_id,
+            recoverable_batch: None,
+            control_tx: Some(control_tx),
+            steer_tx: None,
+        },
+    );
+    tracing::info!(
+        agent = agent_index,
+        channel = %channel_id,
+        session = %session_id,
+        "MCP App capture continuation atomically claimed originating agent"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_prompt_result(
     pool: &mut AgentPool,
@@ -2959,6 +3020,7 @@ fn handle_prompt_result(
     respawn_tasks: &mut tokio::task::JoinSet<()>,
     observer: Option<observer::ObserverHandle>,
     rest_client: Option<&relay::RestClient>,
+    capture_ctx: Option<Arc<PromptContext>>,
 ) -> LoopAction {
     let before = pool.task_map().len();
     let agent_index = result.agent.index;
@@ -2974,6 +3036,34 @@ fn handle_prompt_result(
     // branch below records what actually happened; only the hard-timeout
     // match arm in the death_message construction reads it.
     let mut hard_timeout_fate_suffix: Option<&'static str> = None;
+
+    // Take the capture before any agent can re-enter the pool. Only a normal
+    // `end_turn` whose channel still owns the exact recorded ACP session may
+    // hand off. Every other result clears any partial state and fails closed.
+    let capture_continuation = match (&result.source, &result.outcome) {
+        (PromptSource::Channel(channel_id), PromptOutcome::Ok(acp::StopReason::EndTurn))
+            if config.mcp_app_capture_enabled && !removed_channels.contains(channel_id) =>
+        {
+            let session_id = result.agent.state.sessions.get(channel_id).cloned();
+            match session_id {
+                Some(session_id) => {
+                    result
+                        .agent
+                        .acp
+                        .take_mcp_app_capture(*channel_id, &session_id, &result.turn_id)
+                }
+                None => {
+                    result.agent.acp.clear_mcp_app_capture();
+                    None
+                }
+            }
+        }
+        _ => {
+            result.agent.acp.clear_mcp_app_capture();
+            None
+        }
+    };
+    let capture_handoff = capture_continuation.is_some();
 
     // Requeue BEFORE mark_complete: requeue() sets retry_after with a future
     // deadline, and mark_complete() checks for it to decide whether to preserve
@@ -3049,6 +3139,9 @@ fn handle_prompt_result(
                     PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => {
                         "the turn exceeded the maximum duration".to_string()
                     }
+                    PromptOutcome::McpAppCaptureTimeout(_) => {
+                        "the MCP App capture continuation exceeded its cap".to_string()
+                    }
                     PromptOutcome::AgentExited => "the agent process exited".to_string(),
                     PromptOutcome::Error(e) => format!("{e}"),
                     _ => "repeated failures".to_string(),
@@ -3069,7 +3162,17 @@ fn handle_prompt_result(
     }
 
     match &result.source {
-        PromptSource::Channel(ch) => queue.mark_complete(*ch),
+        PromptSource::Channel(ch) if !capture_handoff => queue.mark_complete(*ch),
+        PromptSource::Channel(ch) => {
+            // Keep the channel in-flight until the direct continuation exits.
+            // This preserves the original turn's queue ordering while the
+            // same agent/session performs the bound capture. Extend its
+            // reservation monotonically: it never shortens an existing
+            // deadline; by default it is a no-op when the original deadline
+            // is already longer than the capture window. This prevents queue
+            // expiry from dispatching this channel concurrently.
+            queue.extend_in_flight_deadline(*ch, config.mcp_app_capture_timeout_secs);
+        }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
     }
 
@@ -3085,6 +3188,7 @@ fn handle_prompt_result(
         PromptOutcome::Error(_) => "error",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
         PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "hard_timeout",
+        PromptOutcome::McpAppCaptureTimeout(_) => "mcp_app_capture_timeout",
         PromptOutcome::AgentExited => "exited",
         PromptOutcome::Cancelled => "cancelled",
         PromptOutcome::CancelDrainTimeout(_) => "cancel_drain_timeout",
@@ -3135,7 +3239,22 @@ fn handle_prompt_result(
                 outcome = outcome_label,
                 "agent_returned"
             );
-            pool.return_agent(result.agent);
+            if let Some(capture) = capture_continuation {
+                if let Some(ctx) = capture_ctx {
+                    spawn_mcp_app_capture_continuation(pool, ctx, result.agent, capture);
+                } else {
+                    // Unit seams without a runtime context must not silently
+                    // create an unmetered continuation. They also cannot hold
+                    // the channel reservation after returning the agent.
+                    result.agent.acp.clear_mcp_app_capture();
+                    if let PromptSource::Channel(channel_id) = result.source {
+                        queue.mark_complete(channel_id);
+                    }
+                    pool.return_agent(result.agent);
+                }
+            } else {
+                pool.return_agent(result.agent);
+            }
         }
         // Fatal outcomes: the agent subprocess is dead or poisoned — respawn it.
         PromptOutcome::AgentExited | PromptOutcome::Timeout(_) => {
@@ -3242,6 +3361,28 @@ fn handle_prompt_result(
                 pid = harness_pid,
                 "agent_returned (cancelled)"
             );
+            pool.return_agent(result.agent);
+        }
+        // The capture cap is a normal, non-fatal outcome once its ACP prompt
+        // has acknowledged cancellation. `run_mcp_app_capture_task` removed
+        // only the originating channel session before returning this result;
+        // every other session and the agent process remain reusable. Keep this
+        // separate from `Timeout`, whose variants describe ordinary-turn
+        // failures and deliberately respawn the slot.
+        PromptOutcome::McpAppCaptureTimeout(capture_cap) => {
+            tracing::warn!(
+                agent = agent_index,
+                outcome = outcome_label,
+                configured_model = %harness_configured_model,
+                pid = harness_pid,
+                capture_cap = ?capture_cap,
+                "MCP App capture continuation timed out; returning healthy agent"
+            );
+            let message = format!(
+                "MCP App capture continuation exceeded mcp_app_capture_timeout_secs ({}s); it was cancelled and the channel session will be recreated.",
+                capture_cap.as_secs()
+            );
+            emit_turn_error(&message, None);
             pool.return_agent(result.agent);
         }
         PromptOutcome::Error(ref e) => {
@@ -4617,6 +4758,8 @@ mod build_mcp_servers_tests {
             mcp_command: "test-mcp-server".into(),
             idle_timeout_secs: config::DEFAULT_IDLE_TIMEOUT_SECS,
             max_turn_duration_secs: config::DEFAULT_MAX_TURN_DURATION_SECS,
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout_secs: config::DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS,
             agents: 1,
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
@@ -4767,7 +4910,7 @@ mod error_outcome_emission_tests {
     use crate::pool::{
         AgentPool, OwnedAgent, PromptOutcome, PromptResult, PromptSource, TimeoutKind,
     };
-    use crate::queue::{BatchEvent, FlushBatch};
+    use crate::queue::{BatchEvent, FlushBatch, QueuedEvent};
     use nostr::{EventBuilder, Keys, Kind};
     use std::collections::HashSet;
 
@@ -4783,6 +4926,8 @@ mod error_outcome_emission_tests {
             mcp_command: "test-mcp-server".into(),
             idle_timeout_secs: config::DEFAULT_IDLE_TIMEOUT_SECS,
             max_turn_duration_secs: config::DEFAULT_MAX_TURN_DURATION_SECS,
+            mcp_app_capture_enabled: false,
+            mcp_app_capture_timeout_secs: config::DEFAULT_MCP_APP_CAPTURE_TIMEOUT_SECS,
             agents: 1,
             heartbeat_interval_secs: 0,
             turn_liveness_secs: 10,
@@ -4855,6 +5000,507 @@ mod error_outcome_emission_tests {
         }
     }
 
+    /// A minimal ACP peer for capture-control regressions. It accepts the
+    /// continuation prompt, waits for its cancellation notification, then
+    /// acknowledges the original prompt as cancelled. This exercises the
+    /// actual capture task and its cleanup drain rather than only its state
+    /// transition helper.
+    async fn capture_control_agent(index: usize) -> OwnedAgent {
+        let script = r#"
+            read -r _prompt
+            read -r _cancel
+            printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"stopReason":"cancelled"}}'
+        "#;
+        OwnedAgent {
+            index,
+            acp: AcpClient::spawn("bash", &["-c".into(), script.into()], &[], false)
+                .await
+                .expect("spawn ACP capture-control peer"),
+            state: Default::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            agent_name: "test".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 1,
+        }
+    }
+
+    fn test_capture(channel_id: Uuid, session_id: String) -> mcp_apps::CaptureContinuation {
+        mcp_apps::CaptureContinuation {
+            context: mcp_apps::CaptureContext {
+                channel_id,
+                session_id,
+                turn_id: "origin-turn".into(),
+            },
+            call_id: "call-1".into(),
+            server: "weather".into(),
+            tool: "get_weather".into(),
+            input: serde_json::json!({"city": "New York"}),
+            result: serde_json::json!({"temperature": 72}),
+            resource_uri: "ui://weather/widget.html".into(),
+        }
+    }
+
+    /// Send a control signal that is already ready when the capture task
+    /// enters its biased select. The prompt arm runs first, installs the
+    /// in-flight prompt, then the actual cleanup path drains the peer's
+    /// cancellation acknowledgement.
+    async fn run_capture_control_task(signal: ControlSignal) -> (PromptResult, Uuid, usize) {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let mut agent = capture_control_agent(0).await;
+        let observer = ObserverHandle::in_process();
+        agent.acp.set_observer(Some(observer.clone()), 0);
+        agent.state.sessions.insert(channel_id, session_id.clone());
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = tokio::sync::oneshot::channel();
+
+        let task = tokio::spawn(pool::run_mcp_app_capture_task(
+            agent,
+            test_capture(channel_id, session_id),
+            capture_context(),
+            result_tx,
+            control_rx,
+            "capture-turn".into(),
+        ));
+
+        // Do not rely on scheduler timing: wait until the actual capture
+        // prompt has been written (and is consequently in flight) before
+        // delivering control. The peer cannot complete without that control.
+        let mut prompt_started = false;
+        for _ in 0..100 {
+            prompt_started = observer.snapshot().iter().any(|event| {
+                event.kind == "acp_write" && event.payload["method"] == "session/prompt"
+            });
+            if prompt_started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(prompt_started, "capture prompt must become in-flight");
+
+        // Model the inbound event that triggered Steer at the same point the
+        // main loop would enqueue it: while capture is in flight, before the
+        // control signal reaches the task. The capture result has no batch,
+        // so this event must remain pending for its ordinary follow-up turn.
+        let mut inbound_queue = EventQueue::new(config::DedupMode::Queue);
+        if matches!(signal, ControlSignal::Steer) {
+            let event = EventBuilder::text_note("arrived while capture ran")
+                .sign_with_keys(&Keys::generate())
+                .expect("sign inbound event");
+            assert!(inbound_queue.push(QueuedEvent {
+                channel_id,
+                event,
+                received_at: std::time::Instant::now(),
+                prompt_tag: "test".into(),
+            }));
+        }
+        let queued_inbound_channels = inbound_queue.pending_channels();
+        control_tx
+            .send(signal)
+            .expect("capture task control receiver is live");
+        task.await.expect("capture task does not panic");
+
+        (
+            result_rx.recv().await.expect("capture task result"),
+            channel_id,
+            queued_inbound_channels,
+        )
+    }
+
+    /// Drive the capture task through the control branch after its prompt has
+    /// completed naturally. The task-local seam models the narrow interval
+    /// where ACP cleared its in-flight marker but `select!` has already chosen
+    /// the control receiver, so this exercises the real task's fallthrough
+    /// rather than only its state-transition helper.
+    async fn run_capture_completed_before_control_task(
+        signal: ControlSignal,
+    ) -> (PromptResult, Uuid) {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let mut agent = capture_control_agent(0).await;
+        agent.state.sessions.insert(channel_id, session_id.clone());
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = tokio::sync::oneshot::channel();
+
+        // The control receiver is ready as soon as the task reaches its
+        // biased select. The prompt arm still writes the continuation prompt
+        // first, and the test-only task wrapper then makes its already-
+        // completed state deterministic.
+        control_tx
+            .send(signal)
+            .expect("capture task control receiver is live");
+        pool::run_mcp_app_capture_task_completed_before_control_for_test(
+            agent,
+            test_capture(channel_id, session_id),
+            capture_context(),
+            result_tx,
+            control_rx,
+            "capture-turn".into(),
+        )
+        .await;
+
+        (
+            result_rx.recv().await.expect("capture task result"),
+            channel_id,
+        )
+    }
+
+    fn capture_context() -> Arc<PromptContext> {
+        let keys = nostr::Keys::generate();
+        Arc::new(PromptContext {
+            mcp_servers: vec![],
+            initial_message: None,
+            idle_timeout: Duration::from_secs(30),
+            max_turn_duration: Duration::from_secs(120),
+            mcp_app_capture_enabled: true,
+            mcp_app_capture_timeout: Duration::from_secs(5),
+            turn_liveness_interval: Duration::ZERO,
+            dedup_mode: config::DedupMode::Queue,
+            system_prompt: None,
+            team_instructions: None,
+            heartbeat_prompt: None,
+            base_prompt: None,
+            cwd: ".".into(),
+            rest_client: relay::RestClient {
+                http: reqwest::Client::new(),
+                base_url: "http://127.0.0.1:0".into(),
+                keys: keys.clone(),
+                auth_tag_json: None,
+            },
+            channel_info: std::collections::HashMap::new(),
+            context_message_limit: 0,
+            max_turns_per_session: 0,
+            permission_mode: config::PermissionMode::Default,
+            agent_keys: keys,
+            agent_owner_pubkey: None,
+            memory_enabled: false,
+            harness_name: "test".into(),
+            relay_url: "ws://127.0.0.1:3000".into(),
+        })
+    }
+
+    /// The capture continuation must receive the checked-out agent directly:
+    /// returning it to an idle slot before spawning would let a concurrent
+    /// dispatch claim the agent for another channel and replace the session.
+    #[tokio::test]
+    async fn capture_handoff_never_exposes_originating_agent_to_pool() {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let mut agent = dummy_agent(0).await;
+        agent.state.sessions.insert(channel_id, session_id.clone());
+
+        let capture = mcp_apps::CaptureContinuation {
+            context: mcp_apps::CaptureContext {
+                channel_id,
+                session_id,
+                turn_id: "origin-turn".into(),
+            },
+            call_id: "call-1".into(),
+            server: "weather".into(),
+            tool: "get_weather".into(),
+            input: serde_json::json!({"city": "New York"}),
+            result: serde_json::json!({"temperature": 72}),
+            resource_uri: "ui://weather/widget.html".into(),
+        };
+        let mut pool = AgentPool::from_slots(vec![None]);
+
+        spawn_mcp_app_capture_continuation(&mut pool, capture_context(), agent, capture);
+
+        assert!(
+            !pool.any_idle(),
+            "the originating agent must not become claimable before capture completes"
+        );
+        assert_eq!(pool.task_map().len(), 1);
+        let task = pool
+            .task_map()
+            .values()
+            .next()
+            .expect("capture task registered");
+        assert_eq!(task.agent_index, 0);
+        assert_eq!(task.channel_id, Some(channel_id));
+        assert!(
+            task.control_tx.is_some(),
+            "capture continuation must remain reachable by the ordinary Stop/!cancel path"
+        );
+
+        // The test only proves the synchronous ownership handoff. Abort before
+        // the inert test subprocess can consume a prompt, then reap its task.
+        pool.join_set.abort_all();
+        while pool.join_set.join_next().await.is_some() {}
+    }
+
+    #[tokio::test]
+    async fn capture_session_mismatch_is_non_transport_and_emits_turn_lifecycle() {
+        let channel_id = Uuid::new_v4();
+        let mut agent = dummy_agent(0).await;
+        let observer = ObserverHandle::in_process();
+        agent.acp.set_observer(Some(observer.clone()), 0);
+        // Deliberately do not install the captured session in state: this is
+        // the expected stale-handoff path, not a broken ACP transport.
+        let capture = mcp_apps::CaptureContinuation {
+            context: mcp_apps::CaptureContext {
+                channel_id,
+                session_id: "stale-session".into(),
+                turn_id: "origin-turn".into(),
+            },
+            call_id: "call-1".into(),
+            server: "weather".into(),
+            tool: "get_weather".into(),
+            input: serde_json::json!({}),
+            result: serde_json::json!({}),
+            resource_uri: "ui://weather/widget.html".into(),
+        };
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        let (_control_tx, control_rx) = tokio::sync::oneshot::channel();
+
+        pool::run_mcp_app_capture_task(
+            agent,
+            capture,
+            capture_context(),
+            result_tx,
+            control_rx,
+            "capture-turn".into(),
+        )
+        .await;
+
+        let result = result_rx.recv().await.expect("capture result");
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(acp::StopReason::EndTurn)
+        ));
+        let kinds: Vec<_> = observer
+            .snapshot()
+            .into_iter()
+            .map(|event| event.kind)
+            .collect();
+        assert_eq!(kinds, vec!["turn_started", "turn_completed"]);
+    }
+
+    #[tokio::test]
+    async fn capture_clean_cancel_and_steer_invalidate_session_and_preserve_steer_inbound_queue() {
+        for (signal, expected_queued_inbound_channels) in
+            [(ControlSignal::Cancel, 0), (ControlSignal::Steer, 1)]
+        {
+            let (result, channel_id, queued_inbound_channels) =
+                run_capture_control_task(signal).await;
+
+            assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+            assert!(
+                !result.agent.state.sessions.contains_key(&channel_id),
+                "a clean in-flight capture cancellation must force a fresh semantic session"
+            );
+            assert!(
+                result.batch.is_none(),
+                "a capture has no triggering batch to consume or requeue"
+            );
+            assert_eq!(
+                queued_inbound_channels, expected_queued_inbound_channels,
+                "only the Steer-triggering inbound event remains queued"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_switch_model_clean_cancel_invalidates_session_after_landing_override() {
+        let (result, channel_id, _) =
+            run_capture_control_task(ControlSignal::SwitchModel("gpt-5".into())).await;
+
+        assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "SwitchModel must force the next ordinary turn to create a fresh session"
+        );
+        assert_eq!(result.agent.desired_model.as_deref(), Some("gpt-5"));
+        assert!(result.agent.model_overridden);
+    }
+
+    #[tokio::test]
+    async fn capture_rotate_clean_cancel_invalidates_session() {
+        let (result, channel_id, _) = run_capture_control_task(ControlSignal::Rotate).await;
+
+        assert!(matches!(result.outcome, PromptOutcome::Cancelled));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "Rotate must force the next ordinary turn to create a fresh session"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_switch_model_completed_before_control_invalidates_and_keeps_override() {
+        let (result, channel_id) =
+            run_capture_completed_before_control_task(ControlSignal::SwitchModel("gpt-5".into()))
+                .await;
+
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(acp::StopReason::EndTurn)
+        ));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "a completed capture followed by SwitchModel must create a fresh next session"
+        );
+        assert_eq!(result.agent.desired_model.as_deref(), Some("gpt-5"));
+        assert!(result.agent.model_overridden);
+    }
+
+    #[tokio::test]
+    async fn capture_rotate_completed_before_control_invalidates_session() {
+        let (result, channel_id) =
+            run_capture_completed_before_control_task(ControlSignal::Rotate).await;
+
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(acp::StopReason::EndTurn)
+        ));
+        assert!(
+            !result.agent.state.sessions.contains_key(&channel_id),
+            "a completed capture followed by Rotate must create a fresh next session"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_cancel_and_steer_completed_before_control_preserve_session() {
+        for signal in [ControlSignal::Cancel, ControlSignal::Steer] {
+            let (result, channel_id) = run_capture_completed_before_control_task(signal).await;
+
+            assert!(matches!(
+                result.outcome,
+                PromptOutcome::Ok(acp::StopReason::EndTurn)
+            ));
+            assert_eq!(
+                result.agent.state.sessions.get(&channel_id),
+                Some(&"capture-session".to_string()),
+                "a completed capture must preserve the synchronized session for Cancel and Steer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_handoff_renews_channel_reservation_and_blocks_same_channel_dispatch() {
+        let channel_id = Uuid::new_v4();
+        let session_id = "capture-session".to_string();
+        let turn_id = "origin-turn".to_string();
+        let mut agent = dummy_agent(0).await;
+        agent.state.sessions.insert(channel_id, session_id.clone());
+        agent
+            .acp
+            .begin_mcp_app_capture(channel_id, session_id.clone(), turn_id.clone());
+        agent.acp.observe_mcp_app_update_for_test(
+            &session_id,
+            &serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-1",
+                "rawInput": {
+                    "server": "weather",
+                    "tool": "get_weather",
+                    "arguments": {"city": "New York"}
+                },
+                "_meta": {"mcp_app_resource_uri": "ui://weather/widget.html"}
+            }),
+        );
+        agent.acp.observe_mcp_app_update_for_test(
+            &session_id,
+            &serde_json::json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-1",
+                "status": "completed",
+                "rawOutput": {"result": {"temperature": 72}},
+                "_meta": {"mcp_app_resource_uri": "ui://weather/widget.html"}
+            }),
+        );
+
+        let event = EventBuilder::text_note("first")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let mut queue = EventQueue::new(config::DedupMode::Queue).with_in_flight_deadline(1);
+        assert!(queue.push(QueuedEvent {
+            channel_id,
+            event,
+            received_at: std::time::Instant::now(),
+            prompt_tag: "test".into(),
+        }));
+        let _batch = queue
+            .flush_next()
+            .expect("first event should reserve channel");
+        let before = queue
+            .in_flight_deadline_for_test(channel_id)
+            .expect("original reservation deadline");
+
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_id = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_id,
+            crate::pool::TaskMeta {
+                agent_index: 0,
+                channel_id: Some(channel_id),
+                turn_id: turn_id.clone(),
+                recoverable_batch: None,
+                control_tx: None,
+                steer_tx: None,
+            },
+        );
+        let mut config = test_config();
+        config.mcp_app_capture_enabled = true;
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            PromptResult {
+                agent,
+                source: PromptSource::Channel(channel_id),
+                turn_id,
+                outcome: PromptOutcome::Ok(acp::StopReason::EndTurn),
+                batch: None,
+            },
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            None,
+            None,
+            Some(capture_context()),
+        );
+
+        let after = queue
+            .in_flight_deadline_for_test(channel_id)
+            .expect("capture continuation keeps reservation");
+        assert!(
+            after > before,
+            "capture handoff must renew the turn deadline"
+        );
+        assert!(queue.is_channel_in_flight(channel_id));
+
+        let next_event = EventBuilder::text_note("second")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        assert!(queue.push(QueuedEvent {
+            channel_id,
+            event: next_event,
+            received_at: std::time::Instant::now(),
+            prompt_tag: "test".into(),
+        }));
+        assert!(
+            queue.flush_next().is_none(),
+            "same-channel work must remain blocked until capture continuation completes"
+        );
+
+        pool.join_set.abort_all();
+        while pool.join_set.join_next().await.is_some() {}
+    }
+
     /// Drive one error outcome through `handle_prompt_result` and return how
     /// many `turn_error` events it emitted to the observer feed.
     async fn turn_errors_emitted_for(outcome: PromptOutcome) -> usize {
@@ -4910,6 +5556,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5027,6 +5674,80 @@ mod error_outcome_emission_tests {
         );
     }
 
+    #[tokio::test]
+    async fn capture_timeout_is_operator_visible_and_never_respawns_the_agent() {
+        let agent = dummy_agent(0).await;
+        let mut pool = AgentPool::from_slots(vec![None]);
+        let task_id = pool.join_set.spawn(async {}).id();
+        pool.task_map_mut().insert(
+            task_id,
+            crate::pool::TaskMeta {
+                agent_index: 0,
+                channel_id: Some(Uuid::new_v4()),
+                turn_id: "capture-timeout-turn".to_string(),
+                recoverable_batch: None,
+                control_tx: None,
+                steer_tx: None,
+            },
+        );
+        let mut queue = EventQueue::new(config::DedupMode::Queue);
+        let config = test_config();
+        let mut heartbeat_in_flight = false;
+        let removed_channels = HashSet::new();
+        let mut crash_history = vec![SlotCircuit {
+            crash_times: Vec::new(),
+            open_until: None,
+            respawn_in_flight: false,
+        }];
+        let (respawn_tx, _respawn_rx) = mpsc::channel(8);
+        let mut respawn_tasks = tokio::task::JoinSet::new();
+        let observer = ObserverHandle::in_process();
+
+        handle_prompt_result(
+            &mut pool,
+            &mut queue,
+            &config,
+            PromptResult {
+                agent,
+                source: PromptSource::Channel(Uuid::new_v4()),
+                turn_id: "capture-timeout-turn".to_string(),
+                outcome: PromptOutcome::McpAppCaptureTimeout(std::time::Duration::from_secs(5)),
+                batch: None,
+            },
+            &mut heartbeat_in_flight,
+            &removed_channels,
+            &mut crash_history,
+            &respawn_tx,
+            &mut respawn_tasks,
+            Some(observer.clone()),
+            None,
+            None,
+        );
+
+        assert!(
+            pool.any_idle(),
+            "a cleanly-cancelled capture returns its agent"
+        );
+        assert!(
+            respawn_tasks.is_empty(),
+            "the normal capture cap must not schedule a respawn"
+        );
+        assert!(
+            crash_history[0].crash_times.is_empty(),
+            "the normal capture cap must not enter circuit-breaker crash history"
+        );
+        let error = observer
+            .snapshot()
+            .into_iter()
+            .find(|event| event.kind == "turn_error")
+            .expect("capture timeout must be operator-visible");
+        assert_eq!(error.payload["outcome"], "mcp_app_capture_timeout");
+        assert_eq!(
+            error.payload["error"],
+            "MCP App capture continuation exceeded mcp_app_capture_timeout_secs (5s); it was cancelled and the channel session will be recreated."
+        );
+    }
+
     /// idle_timeout outcome_label is "idle_timeout"; hard_timeout is "hard_timeout".
     #[tokio::test]
     async fn timeout_outcome_labels_differ() {
@@ -5075,6 +5796,7 @@ mod error_outcome_emission_tests {
                 &respawn_tx,
                 &mut respawn_tasks,
                 Some(observer.clone()),
+                None,
                 None,
             );
             let events = observer.snapshot();
@@ -5164,6 +5886,7 @@ mod error_outcome_emission_tests {
                 &mut crash_history,
                 &respawn_tx,
                 &mut respawn_tasks,
+                None,
                 None,
                 None,
             );
@@ -5271,6 +5994,7 @@ mod error_outcome_emission_tests {
                 &mut respawn_tasks,
                 None,
                 None,
+                None,
             );
             (
                 queue.pending_channels(),
@@ -5361,6 +6085,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5454,6 +6179,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5569,6 +6295,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 
@@ -5701,6 +6428,7 @@ mod error_outcome_emission_tests {
             &respawn_tx,
             &mut respawn_tasks,
             Some(observer.clone()),
+            None,
             None,
         );
 

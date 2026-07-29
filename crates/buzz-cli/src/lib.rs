@@ -161,6 +161,9 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Post an MCP app widget to a channel
+    #[command(subcommand)]
+    App(AppCmd),
     /// Draft owner-reviewed agent creation and updates
     #[command(subcommand)]
     Agents(AgentsCmd),
@@ -224,6 +227,72 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+}
+
+/// MCP app widget commands.
+#[derive(Subcommand)]
+pub enum AppCmd {
+    /// Upload a widget and publish its app anchor event
+    Post {
+        /// Channel UUID
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        channel: Option<String>,
+        /// Optional thread parent event ID (64-character hex)
+        #[arg(long, conflicts_with = "stdin_envelope")]
+        thread: Option<String>,
+        /// MCP tool name represented by this widget
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        tool: Option<String>,
+        /// Widget HTML file path, or '-' to read exact bytes from stdin
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        html: Option<String>,
+        /// Optional JSON tool input
+        #[arg(long, conflicts_with = "stdin_envelope")]
+        input: Option<String>,
+        /// Optional JSON tool result
+        #[arg(long, conflicts_with = "stdin_envelope")]
+        result: Option<String>,
+        /// Plaintext fallback for unsupported clients, notifications, and search
+        #[arg(
+            long,
+            required_unless_present = "stdin_envelope",
+            conflicts_with = "stdin_envelope"
+        )]
+        fallback: Option<String>,
+        /// Read one strict, versioned MCP App post envelope from stdin
+        #[arg(long, conflicts_with_all = ["channel", "thread", "tool", "html", "input", "result", "fallback"])]
+        stdin_envelope: bool,
+    },
+    /// Publish the latest live state for an MCP app widget instance
+    Update {
+        /// MCP app instance UUID
+        #[arg(long)]
+        instance: String,
+        /// JSON state result for the widget
+        #[arg(long)]
+        result: String,
+    },
+    /// Publish a result for a referenced MCP app action
+    Result {
+        /// MCP app action event ID (64-character hex)
+        #[arg(long)]
+        action: String,
+        /// JSON result returned to the widget
+        #[arg(long)]
+        result: String,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1753,6 +1822,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     let client = BuzzClient::new(relay_url, keys, auth_tag, auth_tag_json)?;
 
     match cli.command {
+        Cmd::App(sub) => commands::app::dispatch(sub, &client).await,
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
@@ -1780,7 +1850,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
+    use clap::{error::ErrorKind, CommandFactory};
 
     /// Smoke test: CLI definition is valid and parseable.
     #[test]
@@ -1789,9 +1859,64 @@ mod tests {
     }
 
     #[test]
+    fn stdin_envelope_conflicts_with_every_legacy_post_data_flag() {
+        for flag in [
+            "--channel",
+            "--thread",
+            "--tool",
+            "--html",
+            "--input",
+            "--result",
+            "--fallback",
+        ] {
+            let parsed = Cli::try_parse_from([
+                "buzz",
+                "app",
+                "post",
+                "--stdin-envelope",
+                flag,
+                "legacy-value",
+            ]);
+            let error = match parsed {
+                Ok(_) => panic!("--stdin-envelope must conflict with {flag}"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.kind(),
+                ErrorKind::ArgumentConflict,
+                "--stdin-envelope must conflict with {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdin_envelope_post_parses_without_legacy_flags() {
+        assert!(Cli::try_parse_from(["buzz", "app", "post", "--stdin-envelope"]).is_ok());
+    }
+
+    #[test]
+    fn legacy_app_post_arguments_remain_parseable() {
+        assert!(Cli::try_parse_from([
+            "buzz",
+            "app",
+            "post",
+            "--channel",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "--tool",
+            "weather",
+            "--html",
+            "-",
+            "--fallback",
+            "Weather is available.",
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn command_inventory_is_stable() {
         let expected_groups: Vec<&str> = vec![
             "agents",
+            "app",
             "canvas",
             "channels",
             "dms",
@@ -1853,6 +1978,7 @@ mod tests {
         }
 
         let cmd = Cli::command();
+        assert_eq!(names(&cmd, "app"), vec!["post", "result", "update"]);
         assert_eq!(
             names(&cmd, "agents"),
             vec![
@@ -1980,6 +2106,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
+            ("app", 3),
             ("agents", 5),
             ("canvas", 2),
             ("channels", 16),

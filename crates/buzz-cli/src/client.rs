@@ -1131,11 +1131,21 @@ impl BuzzClient {
             )));
         }
 
-        // 4. SHA-256
-        let sha256 = hex::encode(Sha256::digest(&bytes));
+        self.upload_bytes_with_mime(bytes, &mime).await
+    }
 
-        // 5. PUT request to the BUD-02 /upload endpoint with a generous timeout.
-        // Auth is signed per attempt — matches the per-attempt signing pattern in download_media.
+    /// Upload exact bytes to the relay Blossom endpoint with the supplied MIME type.
+    ///
+    /// This uses the same signed BUD-02 PUT path and retry behavior as
+    /// [`Self::upload_file`], but deliberately does not infer or restrict the MIME
+    /// type. Callers that accept arbitrary app resources must validate their own
+    /// inputs before calling it.
+    pub async fn upload_bytes_with_mime(
+        &self,
+        bytes: Vec<u8>,
+        mime: &str,
+    ) -> Result<BlobDescriptor, CliError> {
+        let sha256 = hex::encode(Sha256::digest(&bytes));
         let upload_timeout = if mime.starts_with("video/") {
             Duration::from_secs(600)
         } else {
@@ -1143,6 +1153,7 @@ impl BuzzClient {
         };
         let url = format!("{}/upload", self.relay_url);
         let upload_body = bytes::Bytes::from(bytes);
+        let mime = mime.to_string();
 
         // The full upload operation — network send AND response body read — lives inside
         // with_retry_body so that a dropped body after 200 headers is retried with the
@@ -1209,6 +1220,52 @@ impl BuzzClient {
                             .timeout(upload_timeout)
                             .header("Authorization", auth_header)
                             .header("Content-Type", &mime)
+                            .header("X-SHA-256", &sha256)
+                            .body(upload_body),
+                    )
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(CliError::Relay { status, body });
+                }
+                resp.json::<BlobDescriptor>().await.map_err(CliError::from)
+            }
+        })
+        .await
+    }
+
+    /// Upload an MCP App HTML document through the relay's dedicated admission route.
+    ///
+    /// The app route deliberately has no compatibility fallback: `/app-upload` is the
+    /// only endpoint that applies the bounded widget validator and stores the vendor
+    /// media type required for non-renderable retrieval.  Callers must supply exact
+    /// widget bytes; the route requires the bare `text/html` content type.
+    pub async fn upload_app_html(&self, bytes: Vec<u8>) -> Result<BlobDescriptor, CliError> {
+        const APP_HTML_MIME: &str = "text/html";
+
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let url = format!("{}/app-upload", self.relay_url);
+        let upload_body = bytes::Bytes::from(bytes);
+
+        // Keep response-body handling inside the retry boundary, matching the generic
+        // uploader. Each retry creates a fresh Blossom authorization event, but never
+        // changes endpoints or relaxes the exact Content-Type contract.
+        self.with_retry_body(|| {
+            let upload_body = upload_body.clone();
+            let url = url.clone();
+            let sha256 = sha256.clone();
+            async move {
+                let auth_header =
+                    sign_blossom_upload(&self.keys, &sha256, APP_HTML_MIME, &self.relay_url)?;
+                let resp = self
+                    .with_auth_tag(
+                        self.http
+                            .put(&url)
+                            .timeout(Duration::from_secs(120))
+                            .header("Authorization", auth_header)
+                            .header("Content-Type", APP_HTML_MIME)
                             .header("X-SHA-256", &sha256)
                             .body(upload_body),
                     )
@@ -1586,9 +1643,9 @@ mod retry_policy_tests {
     use std::sync::Arc;
 
     use axum::body::Body;
-    use axum::extract::State;
+    use axum::extract::{OriginalUri, State};
     use axum::http::{HeaderMap, Response, StatusCode};
-    use axum::routing::post;
+    use axum::routing::{post, put};
     use axum::Router;
     use nostr::{EventBuilder, Keys, Kind};
     use tokio::net::TcpListener;
@@ -2197,6 +2254,94 @@ mod retry_policy_tests {
             auths.iter().all(|a| a.contains("Nostr ")),
             "each attempt must carry Nostr auth"
         );
+    }
+
+    #[tokio::test]
+    async fn app_html_and_generic_uploads_use_their_separate_routes_and_mimes() {
+        type UploadRequests = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+        let requests: UploadRequests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = requests.clone();
+        let app = Router::new()
+            .route(
+                "/{*path}",
+                put(
+                    |State(requests): State<UploadRequests>,
+                     OriginalUri(uri): OriginalUri,
+                     headers: HeaderMap| async move {
+                        requests.lock().unwrap().push((
+                            uri.path().to_string(),
+                            headers
+                                .get("content-type")
+                                .and_then(|value| value.to_str().ok())
+                                .map(str::to_owned),
+                        ));
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                r#"{"url":"https://relay.test/media/blob","sha256":"abc","size":1,"type":"application/octet-stream","uploaded":0}"#,
+                            ))
+                            .unwrap()
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = test_client(&format!("http://{addr}"));
+        client
+            .upload_app_html(b"<!doctype html><main>widget</main>".to_vec())
+            .await
+            .expect("dedicated app upload succeeds");
+        client
+            .upload_bytes_with_mime(b"{}".to_vec(), "application/json")
+            .await
+            .expect("generic result upload succeeds");
+
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![
+                ("/app-upload".to_string(), Some("text/html".to_string())),
+                ("/upload".to_string(), Some("application/json".to_string())),
+            ],
+            "widget and generic result uploads must retain their distinct routes and MIME roles"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_html_upload_never_falls_back_when_the_dedicated_route_rejects() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let state = requests.clone();
+        let app = Router::new()
+            .route(
+                "/{*path}",
+                put(
+                    |State(requests): State<Arc<std::sync::Mutex<Vec<String>>>>,
+                     OriginalUri(uri): OriginalUri| async move {
+                        requests.lock().unwrap().push(uri.path().to_string());
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::from("missing app route"))
+                            .unwrap()
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = test_client(&format!("http://{addr}"));
+        let error = client
+            .upload_app_html(b"<!doctype html><main>widget</main>".to_vec())
+            .await
+            .expect_err("missing app route must fail without a generic upload fallback");
+
+        assert!(matches!(error, CliError::Relay { status: 404, .. }));
+        assert_eq!(*requests.lock().unwrap(), vec!["/app-upload"]);
     }
 
     /// When all retry attempts for a stored event end with a partial body (200

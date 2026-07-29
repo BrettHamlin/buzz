@@ -1,0 +1,12 @@
+{
+  "name": "par242-stock-server",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned local stock MCP Apps server used only by PAR-242 evidence",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server-basic-react": "1.7.5"
+  }
+}
