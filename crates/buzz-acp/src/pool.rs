@@ -1210,8 +1210,8 @@ async fn apply_permission_mode(
 /// Legacy agents (`protocol_version < 2`) don't receive `base_prompt` via the
 /// system role in `session/new`, so it must ride along in the user message.
 /// Agents with `protocol_version >= 2`, or any agent without a `base_prompt`,
-/// get `body` unchanged. The gate lives here so the heartbeat and
-/// initial-message dispatch paths can't drift apart again.
+/// get `body` unchanged. The gate lives here so the heartbeat and direct
+/// prompt dispatch paths can't drift apart again.
 pub(crate) fn prepend_base_for_legacy(
     protocol_version: u32,
     base_prompt: Option<&str>,
@@ -1225,21 +1225,31 @@ pub(crate) fn prepend_base_for_legacy(
     }
 }
 
-/// Prepend the `[Channel Canvas]` section to the legacy initial-message body.
+/// Render configured cold-session grounding as one section of the first real
+/// event prompt. Base and canvas deliberately do not belong here: their normal
+/// delivery paths already add them exactly once for the active ACP protocol.
+fn session_recovery_section(initial_message: Option<&str>) -> Option<String> {
+    initial_message
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(|message| format!("[Session Recovery]\n{message}"))
+}
+
+/// Add recovery grounding only to a new channel session's event prompt.
 ///
-/// Protocol-v2 agents already receive the canvas in `systemPrompt`; only
-/// legacy (protocol_version < 2) agents need it injected here so it arrives
-/// before the first prompt — the same "every turn" semantics as per-turn core.
-/// Heartbeats never have an initial_message, so the caller is responsible for
-/// not passing a canvas when `source` is `Heartbeat`.
-pub(crate) fn prepend_canvas_for_legacy(
-    protocol_version: u32,
-    agent_canvas: Option<&str>,
-    body: &str,
-) -> String {
-    match agent_canvas {
-        Some(canvas) if protocol_version < 2 => format!("{canvas}\n\n{body}"),
-        _ => body.to_string(),
+/// The caller has already used `format_prompt`, which is the single owner of
+/// protocol-specific base and canvas sections. This helper therefore only adds
+/// the labeled recovery section and cannot duplicate either one.
+fn add_recovery_to_new_channel_prompt(
+    prompt_sections: &mut Vec<String>,
+    is_new_session: bool,
+    source: &PromptSource,
+    initial_message: Option<&str>,
+) {
+    if is_new_session && matches!(source, PromptSource::Channel(_)) {
+        if let Some(recovery) = session_recovery_section(initial_message) {
+            prompt_sections.insert(0, recovery);
+        }
     }
 }
 
@@ -1379,11 +1389,11 @@ fn send_prompt_result(
 ///
 /// Lifecycle:
 /// 1. Resolve or create a session (channel or heartbeat).
-/// 2. Send `initial_message` on new channel sessions (if configured).
-/// 3. Fetch conversation context if needed (thread reply or DM).
-/// 4. Build the prompt text from batch + context.
-/// 5. Send the actual prompt with turn timeout.
-/// 6. Handle all error paths, always returning the agent via `result_tx`.
+/// 2. Fetch conversation context if needed (thread reply or DM).
+/// 3. Build the event prompt, folding recovery grounding into its first turn
+///    when this is a new channel session.
+/// 4. Send that single prompt with turn timeout.
+/// 5. Handle all error paths, always returning the agent via `result_tx`.
 ///
 /// The agent is ALWAYS returned — even on panic the `JoinSet` detects the
 /// abort and the caller uses `task_map` to recover the agent index.
@@ -1439,7 +1449,7 @@ pub async fn run_prompt_task(
     );
 
     // Start liveness with `turn_started`, not the final session/prompt call:
-    // session creation, context fetches, and an initial message can themselves
+    // session creation, context fetches, and recovery grounding can themselves
     // take longer than the desktop's bounded prune pause. This future is pinned
     // for the whole task and dropped with the turn on every exit path.
     //
@@ -1713,155 +1723,13 @@ pub async fn run_prompt_task(
         }),
     );
 
-    if is_new_session {
-        if let (PromptSource::Channel(cid), Some(ref initial_msg)) = (&source, &ctx.initial_message)
-        {
-            tracing::info!(
-                target: "pool::session",
-                "sending initial_message to session {session_id} for channel {cid}"
-            );
-            // For agents with systemPrompt support (protocol_version >= 2),
-            // base_prompt is delivered via the system role in session/new.
-            // Legacy agents receive it via [Base] in the user message instead.
-            // Canvas is also injected here for legacy agents: protocol-v2 agents
-            // already have it in systemPrompt; legacy agents need it before the
-            // first prompt, matching the "every turn" per-turn delivery semantics.
-            let init_msg = prepend_base_for_legacy(
-                if agent.has_system_prompt_support() {
-                    2
-                } else {
-                    1
-                },
-                ctx.base_prompt,
-                initial_msg,
-            );
-            let init_msg = prepend_canvas_for_legacy(
-                if agent.has_system_prompt_support() {
-                    2
-                } else {
-                    1
-                },
-                agent_canvas.as_deref(),
-                &init_msg,
-            );
-            let init_result = agent
-                .acp
-                .session_prompt_with_idle_timeout(
-                    &session_id,
-                    &init_msg,
-                    ctx.idle_timeout,
-                    ctx.max_turn_duration,
-                )
-                .await;
-
-            match init_result {
-                Ok(stop_reason) => {
-                    tracing::info!(
-                        target: "pool::session",
-                        "initial_message complete for channel {cid}: {stop_reason:?}"
-                    );
-                }
-                Err(AcpError::AgentExited) => {
-                    agent.state.invalidate_all();
-                    send_prompt_result(
-                        &result_tx,
-                        &turn_id,
-                        agent,
-                        source,
-                        PromptOutcome::AgentExited,
-                        requeue_batch_if_queue(&ctx, batch),
-                    );
-                    return;
-                }
-                Err(AcpError::IdleTimeout(_)) => {
-                    tracing::warn!(
-                        target: "pool::session",
-                        "initial_message idle timeout ({}s) for channel {cid} — cancelling",
-                        ctx.idle_timeout.as_secs()
-                    );
-                    match agent
-                        .acp
-                        .cancel_with_cleanup(&session_id, ctx.idle_timeout)
-                        .await
-                    {
-                        Ok(_) => {
-                            agent.state.invalidate(&source);
-                        }
-                        Err(AcpError::AgentExited) => {
-                            agent.state.invalidate_all();
-                            send_prompt_result(
-                                &result_tx,
-                                &turn_id,
-                                agent,
-                                source,
-                                PromptOutcome::AgentExited,
-                                requeue_batch_if_queue(&ctx, batch),
-                            );
-                            return;
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                target: "pool::session",
-                                "cancel_with_cleanup failed during initial_message timeout: {e}"
-                            );
-                            agent.state.invalidate(&source);
-                        }
-                    }
-                    send_prompt_result(
-                        &result_tx,
-                        &turn_id,
-                        agent,
-                        source,
-                        PromptOutcome::Timeout(TimeoutKind::Idle),
-                        requeue_batch_if_queue(&ctx, batch),
-                    );
-                    return;
-                }
-                Err(AcpError::HardTimeout { silence }) => {
-                    let recently_active = silence < RECENT_ACTIVITY_WINDOW;
-                    tracing::error!(
-                        target: "pool::session",
-                        "hard timeout ({}s cap, silence {silence:?}, recently_active={recently_active}) during initial_message for channel {cid} — agent process is unrecoverable",
-                        ctx.max_turn_duration.as_secs()
-                    );
-                    agent.state.invalidate_all();
-                    send_prompt_result(
-                        &result_tx,
-                        &turn_id,
-                        agent,
-                        source,
-                        PromptOutcome::Timeout(TimeoutKind::Hard { recently_active }),
-                        requeue_batch_if_queue(&ctx, batch),
-                    );
-                    return;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        target: "pool::session",
-                        "initial_message failed for channel {cid}: {e} — invalidating session"
-                    );
-                    agent.state.invalidate(&source);
-                    send_prompt_result(
-                        &result_tx,
-                        &turn_id,
-                        agent,
-                        source,
-                        PromptOutcome::Error(e),
-                        requeue_batch_if_queue(&ctx, batch),
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
     // When the batch is a single slash-command message (e.g. "@Eva /goal …"),
     // `slash_command` holds the bare command. It is sent as the FIRST prompt
     // content block so ACP connectors' slash-command detection
     // (`prompt[0].text.startsWith("/")`) fires; the wrapped Buzz context
     // follows as a second block.
     let mut slash_command: Option<String> = None;
-    let prompt_sections: Vec<String> = if let Some(text) = prompt_text {
+    let mut prompt_sections: Vec<String> = if let Some(text) = prompt_text {
         // Heartbeats create their session before this point, so a Goose method-not-found
         // probe has already selected the correct framing for this process.
         let text = prepend_base_for_legacy(
@@ -1932,6 +1800,21 @@ pub async fn run_prompt_task(
         );
         return;
     };
+
+    // Recovery grounding used to be sent as its own completed `session/prompt`
+    // before the triggering event. That doubled cold-session model work and
+    // allowed the recovery turn to diverge from the event turn. Keep the
+    // grounding, but make it the first section of the one real event prompt.
+    //
+    // Do not use the legacy base/canvas prepend helpers here: `format_prompt`
+    // already owns those sections for legacy agents, while modern agents got
+    // them in `session/new`. Adding them again would duplicate their context.
+    add_recovery_to_new_channel_prompt(
+        &mut prompt_sections,
+        is_new_session,
+        &source,
+        ctx.initial_message.as_deref(),
+    );
 
     // 💬 — fire-and-forget so the prompt fires immediately.
     // The guard's cleanup (spawned on drop) removes 💬 after the turn completes.
@@ -4074,12 +3957,12 @@ mod tests {
             .any(|entry| entry.name == "BUZZ_GIT_ORIGIN_CHANNEL_ID"));
     }
 
-    // These pin the initial_message dispatch path (run_prompt_task, ~line 855):
-    // a legacy agent WITH a base_prompt must get [Base] prepended to the user
-    // message. This is the exact regression that shipped in the round-2 bug.
+    // These pin the shared legacy user-message framing: a legacy agent with a
+    // base prompt must get `[Base]` prepended, while a modern agent gets it via
+    // `session/new`.
 
     #[test]
-    fn test_initial_message_legacy_agent_gets_base_prepended() {
+    fn legacy_user_prompt_gets_base_prepended() {
         // protocol_version 1 + Some(base_prompt): [Base] rides along in the
         // user message, composed as `[Base]\n{bp}\n\n{initial_msg}`.
         let composed = prepend_base_for_legacy(1, Some("you are a helpful agent"), "hello channel");
@@ -4088,7 +3971,7 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_message_modern_agent_omits_base() {
+    fn modern_user_prompt_omits_base() {
         // protocol_version 2 receives base_prompt via session/new, so the user
         // message is left untouched even when a base_prompt is present.
         let composed = prepend_base_for_legacy(2, Some("you are a helpful agent"), "hello channel");
@@ -4147,84 +4030,294 @@ mod tests {
     }
 
     #[test]
-    fn test_initial_message_legacy_agent_without_base_is_unchanged() {
+    fn legacy_user_prompt_without_base_is_unchanged() {
         // No base_prompt configured: nothing to prepend regardless of version.
         let composed = prepend_base_for_legacy(1, None, "hello channel");
         assert_eq!(composed, "hello channel");
     }
 
-    // ── prepend_canvas_for_legacy ─────────────────────────────────────────────
-
     #[test]
-    fn test_initial_message_legacy_agent_gets_canvas_prepended() {
-        // Legacy agents (protocol_version < 2) receive the canvas section before
-        // the initial-message body so it arrives before the first prompt.
-        let canvas = "[Channel Canvas]\nCanvas revision (event ID): abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234\nLast modified: 2024-01-15T10:30:00Z\nFetch current content with: buzz canvas get --channel 00f1ccaf-1506-4dd7-9a0e-fa67e9e486ae";
-        let composed = prepend_canvas_for_legacy(1, Some(canvas), "do the thing");
-        assert!(
-            composed.starts_with("[Channel Canvas]"),
-            "canvas must precede the body"
-        );
-        assert!(
-            composed.ends_with("do the thing"),
-            "body must follow the canvas"
-        );
-        assert!(
-            composed.contains("\n\ndo the thing"),
-            "canvas and body separated by blank line"
-        );
-    }
-
-    #[test]
-    fn test_initial_message_modern_agent_omits_canvas_from_body() {
-        // Protocol-v2 agents receive canvas in systemPrompt; it must NOT be
-        // duplicated in the initial-message user turn.
-        let canvas = "[Channel Canvas]\nsome section";
-        let composed = prepend_canvas_for_legacy(2, Some(canvas), "do the thing");
+    fn session_recovery_section_is_labeled_and_ignores_blank_values() {
         assert_eq!(
-            composed, "do the thing",
-            "modern agent initial message must not contain canvas"
+            session_recovery_section(Some("  resume the assigned work  ")),
+            Some("[Session Recovery]\nresume the assigned work".into())
         );
-        assert!(
-            !composed.contains("[Channel Canvas]"),
-            "canvas must be absent from modern agent initial message"
-        );
+        assert_eq!(session_recovery_section(Some(" \n\t ")), None);
+        assert_eq!(session_recovery_section(None), None);
     }
 
     #[test]
-    fn test_initial_message_legacy_agent_no_canvas_is_unchanged() {
-        // No canvas present: body passes through unmodified.
-        let composed = prepend_canvas_for_legacy(1, None, "do the thing");
-        assert_eq!(composed, "do the thing");
+    fn legacy_cold_event_keeps_base_and_canvas_singleton_when_recovery_is_added() {
+        let channel_id = Uuid::new_v4();
+        let batch = one_event_batch(channel_id);
+        let mut sections = crate::queue::format_prompt(
+            &batch,
+            &crate::queue::FormatPromptArgs {
+                has_system_prompt_support: false,
+                base_prompt: Some("BASE_MARKER"),
+                agent_canvas: Some("[Channel Canvas]\nCANVAS_MARKER"),
+                ..Default::default()
+            },
+        );
+        add_recovery_to_new_channel_prompt(
+            &mut sections,
+            true,
+            &PromptSource::Channel(channel_id),
+            Some("RECOVERY_MARKER"),
+        );
+        let prompt = sections.join("\n");
+        assert_eq!(prompt.matches("BASE_MARKER").count(), 1);
+        assert_eq!(prompt.matches("CANVAS_MARKER").count(), 1);
+        assert_eq!(prompt.matches("RECOVERY_MARKER").count(), 1);
+        assert!(prompt.contains("[Session Recovery]"));
     }
 
-    #[test]
-    fn test_initial_message_legacy_canvas_and_base_compose_correctly() {
-        // Verify the full composition order when both base and canvas are present:
-        // [Base] → canvas section → initial-message body.
-        let canvas = "[Channel Canvas]\ncanvas content";
-        let base_composed = prepend_base_for_legacy(1, Some("be helpful"), "do the thing");
-        let full = prepend_canvas_for_legacy(1, Some(canvas), &base_composed);
-        assert!(
-            full.starts_with("[Channel Canvas]"),
-            "canvas must be first in composed message"
+    /// A wire-level regression fixture for #123. The local scripted ACP peer
+    /// captures initialize, session/new, and session/prompt only; it never
+    /// contacts a relay or model. This pins the cold-session contract at the
+    /// JSON-RPC boundary instead of merely checking prompt string helpers.
+    #[tokio::test]
+    async fn cold_channel_event_uses_one_prompt_with_recovery_and_event() {
+        let capture_path = std::env::temp_dir().join(format!(
+            "buzz-acp-recovery-prompt-{}.ndjson",
+            Uuid::new_v4()
+        ));
+        let capture = capture_path.to_string_lossy();
+        let script = format!(
+            r#"
+                read -r init
+                printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":2,"agentCapabilities":{{}}}}}}'
+                read -r new
+                printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"fixture-session"}}}}'
+                read -r prompt
+                printf '%s\n%s\n%s\n' "$init" "$new" "$prompt" > '{capture}'
+                printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
+                sleep 1
+            "#,
         );
-        assert!(
-            full.contains("[Base]"),
-            "base must be present in composed message"
+        let mut acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
+            .await
+            .expect("spawn scripted ACP fixture");
+        acp.initialize().await.expect("fixture initialize");
+
+        let channel_id = Uuid::new_v4();
+        let mut state = SessionState::default();
+        state
+            .canvas_sections
+            .insert(channel_id, "[Channel Canvas]\nFIXTURE_CANVAS_MARKER".into());
+        let agent = OwnedAgent {
+            index: 0,
+            acp,
+            state,
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            agent_name: "fixture-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 2,
+        };
+
+        let mut context = make_prompt_context_no_owner();
+        context.initial_message = Some("FIXTURE_RECOVERY_MARKER".into());
+        context.base_prompt = Some("FIXTURE_BASE_MARKER");
+        context.channel_info = ChannelInfoResolver::new(
+            std::collections::HashMap::from([(
+                channel_id,
+                crate::relay::ChannelInfo {
+                    name: "fixture".into(),
+                    channel_type: "stream".into(),
+                },
+            )]),
+            context.rest_client.clone(),
         );
-        assert!(
-            full.ends_with("do the thing"),
-            "body must be last in composed message"
+
+        let fixture_keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9), "FIXTURE_EVENT_MARKER")
+            .sign_with_keys(&fixture_keys)
+            .expect("sign fixture event");
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event,
+                prompt_tag: "fixture".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        run_prompt_task(
+            agent,
+            Some(batch),
+            None,
+            Arc::new(context),
+            result_tx,
+            None,
+            "fixture-turn".into(),
+        )
+        .await;
+        let mut result = result_rx.recv().await.expect("prompt result");
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(StopReason::EndTurn)
+        ));
+        result.agent.acp.shutdown().await;
+
+        let captured = std::fs::read_to_string(&capture_path).expect("read fixture capture");
+        std::fs::remove_file(&capture_path).expect("remove fixture capture");
+        let requests: Vec<serde_json::Value> = captured
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("captured JSON-RPC request"))
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["method"] == "session/prompt")
+                .count(),
+            1,
+            "a cold event must issue exactly one ACP prompt"
         );
-        // Order: canvas → base → body
-        let canvas_pos = full.find("[Channel Canvas]").unwrap();
-        let base_pos = full.find("[Base]").unwrap();
-        let body_pos = full.find("do the thing").unwrap();
-        assert!(
-            canvas_pos < base_pos && base_pos < body_pos,
-            "order must be: canvas → base → body"
+
+        let new = requests
+            .iter()
+            .find(|request| request["method"] == "session/new")
+            .expect("session/new request");
+        assert_eq!(
+            new["params"]["systemPrompt"]
+                .as_str()
+                .map(|value| value.matches("FIXTURE_BASE_MARKER").count()),
+            Some(1),
+            "base prompt belongs exactly once in session/new"
         );
+        assert_eq!(
+            new["params"]["systemPrompt"]
+                .as_str()
+                .map(|value| value.matches("FIXTURE_CANVAS_MARKER").count()),
+            Some(1),
+            "canvas belongs exactly once in session/new"
+        );
+
+        let prompt = requests
+            .iter()
+            .find(|request| request["method"] == "session/prompt")
+            .expect("session/prompt request");
+        let body = prompt["params"]["prompt"]
+            .as_array()
+            .expect("prompt blocks")
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("[Session Recovery]\nFIXTURE_RECOVERY_MARKER"));
+        assert!(body.contains("FIXTURE_EVENT_MARKER"));
+        assert!(!body.contains("FIXTURE_BASE_MARKER"));
+        assert!(!body.contains("FIXTURE_CANVAS_MARKER"));
+    }
+
+    #[tokio::test]
+    async fn warm_channel_event_does_not_repeat_recovery_grounding() {
+        let capture_path =
+            std::env::temp_dir().join(format!("buzz-acp-warm-prompt-{}.ndjson", Uuid::new_v4()));
+        let capture = capture_path.to_string_lossy();
+        let script = format!(
+            r#"
+                read -r init
+                printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":2,"agentCapabilities":{{}}}}}}'
+                read -r prompt
+                printf '%s\n%s\n' "$init" "$prompt" > '{capture}'
+                printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"stopReason":"end_turn"}}}}'
+                sleep 1
+            "#,
+        );
+        let mut acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
+            .await
+            .expect("spawn scripted ACP fixture");
+        acp.initialize().await.expect("fixture initialize");
+
+        let channel_id = Uuid::new_v4();
+        let mut state = SessionState::default();
+        state.sessions.insert(channel_id, "fixture-session".into());
+        let agent = OwnedAgent {
+            index: 0,
+            acp,
+            state,
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            agent_name: "fixture-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 2,
+        };
+        let mut context = make_prompt_context_no_owner();
+        context.initial_message = Some("FIXTURE_RECOVERY_MARKER".into());
+        context.channel_info = ChannelInfoResolver::new(
+            std::collections::HashMap::from([(
+                channel_id,
+                crate::relay::ChannelInfo {
+                    name: "fixture".into(),
+                    channel_type: "stream".into(),
+                },
+            )]),
+            context.rest_client.clone(),
+        );
+        let fixture_keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9), "FIXTURE_WARM_EVENT_MARKER")
+            .sign_with_keys(&fixture_keys)
+            .expect("sign fixture event");
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event,
+                prompt_tag: "fixture".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+        run_prompt_task(
+            agent,
+            Some(batch),
+            None,
+            Arc::new(context),
+            result_tx,
+            None,
+            "fixture-turn".into(),
+        )
+        .await;
+        let mut result = result_rx.recv().await.expect("prompt result");
+        assert!(matches!(
+            result.outcome,
+            PromptOutcome::Ok(StopReason::EndTurn)
+        ));
+        result.agent.acp.shutdown().await;
+
+        let captured = std::fs::read_to_string(&capture_path).expect("read fixture capture");
+        std::fs::remove_file(&capture_path).expect("remove fixture capture");
+        let requests: Vec<serde_json::Value> = captured
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("captured JSON-RPC request"))
+            .collect();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["method"] != "session/new"),
+            "a warm channel must retain its existing ACP session"
+        );
+        let prompt = requests
+            .iter()
+            .find(|request| request["method"] == "session/prompt")
+            .expect("session/prompt request");
+        let body = prompt["params"]["prompt"]
+            .as_array()
+            .expect("prompt blocks")
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("FIXTURE_WARM_EVENT_MARKER"));
+        assert!(!body.contains("FIXTURE_RECOVERY_MARKER"));
+        assert!(!body.contains("[Session Recovery]"));
     }
 
     // Pin the session/new systemPrompt framing: each present prompt carries its
