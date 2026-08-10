@@ -1994,7 +1994,7 @@ pub async fn run_prompt_task(
                     } else {
                         // Race 1 resolution: turn completed naturally before cancel
                         // could fire. last_prompt_id is None — cleared by
-                        // session_prompt_with_idle_timeout() on success. The prompt
+                        // session_prompt_blocks_with_idle_timeout() on success. The prompt
                         // future was dropped by select! — its Ok result is gone.
                         //
                         // Note: this `else` branch (last_prompt_id is None) cannot
