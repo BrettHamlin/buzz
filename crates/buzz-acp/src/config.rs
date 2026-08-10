@@ -361,11 +361,18 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_NO_IGNORE_SELF")]
     pub no_ignore_self: bool,
 
-    /// Maximum number of context messages to include for thread replies and DMs.
-    /// Set to 0 to disable automatic context fetching. Max 100.
-    #[arg(long, env = "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT", default_value_t = 12,
+    /// Maximum historical messages to include while grounding a new or rotated
+    /// ACP session. Reused sessions retain their own context and do not fetch.
+    /// Set to 0 to disable automatic historical grounding. Max 100.
+    #[arg(long, env = "BUZZ_ACP_CONTEXT_MESSAGE_LIMIT", default_value_t = 4,
           value_parser = clap::value_parser!(u32).range(0..=100))]
     pub context_message_limit: u32,
+
+    /// Maximum UTF-8 bytes of historical grounding. The triggering event is
+    /// not part of this budget and is always rendered in full.
+    #[arg(long, env = "BUZZ_ACP_CONTEXT_BYTE_LIMIT", default_value_t = 32_768,
+          value_parser = clap::value_parser!(usize))]
+    pub context_byte_limit: usize,
 
     /// Maximum turns per session before proactive rotation. 0 = disabled
     /// (rotate only on MaxTokens / MaxTurnRequests).
@@ -522,6 +529,7 @@ pub struct Config {
     pub no_mention_filter: bool,
     pub config_path: PathBuf,
     pub context_message_limit: u32,
+    pub context_byte_limit: usize,
     /// Maximum turns per session before proactive rotation. 0 = disabled.
     pub max_turns_per_session: u32,
     pub presence_enabled: bool,
@@ -868,6 +876,13 @@ impl Config {
             ));
         }
 
+        if args.context_byte_limit < crate::queue::MIN_HISTORICAL_CONTEXT_BYTE_LIMIT {
+            return Err(ConfigError::ConfigFile(format!(
+                "context byte limit must be at least {} bytes to retain a complete historical-context recovery route",
+                crate::queue::MIN_HISTORICAL_CONTEXT_BYTE_LIMIT
+            )));
+        }
+
         let heartbeat_prompt = if let Some(text) = args.heartbeat_prompt {
             Some(text)
         } else if let Some(ref path) = args.heartbeat_prompt_file {
@@ -1089,6 +1104,7 @@ impl Config {
             no_mention_filter: args.no_mention_filter,
             config_path: args.config,
             context_message_limit: args.context_message_limit,
+            context_byte_limit: args.context_byte_limit,
             max_turns_per_session: args.max_turns_per_session,
             presence_enabled: !args.no_presence,
             typing_enabled: !args.no_typing,
@@ -1131,7 +1147,7 @@ impl Config {
             format!(" allowed_respond_to=[{}]", modes.join(","))
         };
         format!(
-            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}",
+            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} meh={:?} ignore_self={} context_limit={} context_byte_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}",
             self.relay_url,
             self.keys.public_key().to_hex(),
             self.agent_command,
@@ -1146,6 +1162,7 @@ impl Config {
             self.multiple_event_handling,
             self.ignore_self,
             self.context_message_limit,
+            self.context_byte_limit,
             self.max_turns_per_session,
             self.presence_enabled,
             self.typing_enabled,
@@ -1462,7 +1479,8 @@ mod tests {
             channels_override: None,
             no_mention_filter: false,
             config_path: PathBuf::from("./buzz-acp.toml"),
-            context_message_limit: 12,
+            context_message_limit: 4,
+            context_byte_limit: 32_768,
             max_turns_per_session: 0,
             presence_enabled: true,
             typing_enabled: true,
@@ -2204,6 +2222,40 @@ channels = "ALL"
         let args = CliArgs::try_parse_from(["buzz-acp", "--private-key", &key, "--lazy-pool=true"]);
         assert!(args.is_err(), "bool flags do not take an explicit value");
         assert!(CliArgs::parse_from(["buzz-acp", "--private-key", &key, "--lazy-pool"]).lazy_pool);
+    }
+
+    #[test]
+    fn historical_grounding_defaults_to_four_messages_and_32_kib() {
+        let args = CliArgs::parse_from(["buzz-acp", "--private-key", TEST_PRIVATE_KEY]);
+        assert_eq!(args.context_message_limit, 4);
+        assert_eq!(args.context_byte_limit, 32_768);
+    }
+
+    #[test]
+    fn historical_grounding_rejects_byte_limits_that_cannot_hold_a_full_route() {
+        let minimum = crate::queue::MIN_HISTORICAL_CONTEXT_BYTE_LIMIT;
+        for invalid in [0, 1, minimum - 1] {
+            let args = CliArgs::try_parse_from([
+                "buzz-acp",
+                "--private-key",
+                TEST_PRIVATE_KEY,
+                "--context-byte-limit",
+                &invalid.to_string(),
+            ])
+            .expect("clap should parse the numeric limit");
+            let error = Config::from_args(args).expect_err("limit must fail validation");
+            assert!(error.to_string().contains("context byte limit"));
+        }
+
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--context-byte-limit",
+            &minimum.to_string(),
+        ])
+        .expect("clap should parse the minimum limit");
+        assert!(Config::from_args(args).is_ok());
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! 1. [`AcpClient::spawn`] — launch agent binary as subprocess
 //! 2. [`AcpClient::initialize`] — protocol version negotiation
 //! 3. [`AcpClient::session_new`] — create session with MCP server config
-//! 4. [`AcpClient::session_prompt_with_idle_timeout`] — send prompt with idle/hard deadline, return stop reason
+//! 4. [`AcpClient::session_prompt_blocks_with_idle_timeout`] — send prompt with idle/hard deadline, return stop reason
 //! 5. [`AcpClient::session_cancel`] / [`AcpClient::cancel_with_cleanup`] — cancel in-flight turn
 
 use futures_util::StreamExt;
@@ -160,9 +160,9 @@ pub struct AcpClient {
     permission_responded: bool,
     /// The JSON-RPC id of the most recently sent `session/prompt` request.
     /// Used by [`cancel_with_cleanup`] to drain the correct response.
-    /// Set in [`session_prompt_with_idle_timeout`]; consumed in [`cancel_with_cleanup`].
+    /// Set in [`session_prompt_blocks_with_idle_timeout`]; consumed in [`cancel_with_cleanup`].
     last_prompt_id: Option<u64>,
-    /// Hard deadline for the current turn, set by `session_prompt_with_idle_timeout`.
+    /// Hard deadline for the current turn, set by `session_prompt_blocks_with_idle_timeout`.
     /// Inherited by `cancel_with_cleanup` so the drain loop shares the same budget
     /// rather than starting a fresh timer (prevents double-jeopardy).
     current_hard_deadline: Option<tokio::time::Instant>,
@@ -201,7 +201,7 @@ pub struct AcpClient {
     /// Per-turn channel for receiving goose-native non-cancelling steer
     /// requests from the main loop. Installed by
     /// [`install_steer_rx`](Self::install_steer_rx) at dispatch and
-    /// consumed (via `take()`) by `session_prompt_with_idle_timeout` so it
+    /// consumed (via `take()`) by `session_prompt_blocks_with_idle_timeout` so it
     /// is dropped at scope exit alongside the turn it served. `None`
     /// outside of a goose-native turn — the read loop's steer arm is
     /// disabled in that case.
@@ -735,27 +735,7 @@ impl AcpClient {
         self.send_request("session/set_model", params).await
     }
 
-    /// Send `session/prompt` with idle-based timeout instead of wall-clock.
-    ///
-    /// The idle deadline resets on any stdout activity from the agent. The hard
-    /// deadline is an absolute wall-clock cap (safety valve).
-    pub async fn session_prompt_with_idle_timeout(
-        &mut self,
-        session_id: &str,
-        prompt_text: &str,
-        idle_timeout: std::time::Duration,
-        max_duration: std::time::Duration,
-    ) -> Result<StopReason, AcpError> {
-        self.session_prompt_blocks_with_idle_timeout(
-            session_id,
-            std::slice::from_ref(&prompt_text),
-            idle_timeout,
-            max_duration,
-        )
-        .await
-    }
-
-    /// Like [`session_prompt_with_idle_timeout`](Self::session_prompt_with_idle_timeout),
+    /// Like [`session_prompt_blocks_with_idle_timeout`](Self::session_prompt_blocks_with_idle_timeout),
     /// but sends each entry in `prompt_blocks` as a separate text content block.
     ///
     /// Used for slash-command pass-through: ACP connectors detect commands via
@@ -885,7 +865,7 @@ impl AcpClient {
     /// non-cancelling mid-turn delivery.
     ///
     /// Called by the dispatch path immediately before
-    /// [`session_prompt_with_idle_timeout`] for all prompt tasks.
+    /// [`session_prompt_blocks_with_idle_timeout`] for all prompt tasks.
     /// The matching `Sender` is stored in `TaskMeta.steer_tx` for the
     /// main loop's mode-gate fork to drive.
     ///
