@@ -1359,6 +1359,9 @@ pub struct FormatPromptArgs<'a> {
     pub agent_core: Option<&'a str>,
     pub channel_info: Option<&'a PromptChannelInfo>,
     pub conversation_context: Option<&'a ConversationContext>,
+    /// Exact UTF-8 cap for the rendered historical-context section. This is
+    /// separate from the current event, which is rendered later and intact.
+    pub historical_context_byte_limit: Option<usize>,
     pub profile_lookup: Option<&'a PromptProfileLookup>,
     /// When true, base_prompt and system_prompt are delivered via the system
     /// role (session/new) and omitted from the user message. When false
@@ -1494,7 +1497,39 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
 
     // 3. Conversation context (thread or DM).
     if let Some(ctx) = args.conversation_context {
-        sections.push(format_conversation_context(ctx, args.profile_lookup));
+        let unbounded_context = format_conversation_context(ctx, args.profile_lookup);
+        let context_exceeds_limit = args
+            .historical_context_byte_limit
+            .is_some_and(|limit| unbounded_context.len() > limit);
+        let needs_marker = conversation_context_is_truncated(ctx) || context_exceeds_limit;
+        let marker =
+            needs_marker.then(|| historical_truncation_marker(batch.channel_id, &thread_tags));
+        let context_limit = match (args.historical_context_byte_limit, marker.as_ref()) {
+            // The ACP prompt joins sections with two newlines. Reserve both
+            // that separator and the full retrievable-history marker before
+            // capping the rendered context, so the combined historical
+            // grounding stays inside its configured byte budget.
+            (Some(limit), Some(marker)) => {
+                Some(limit.saturating_sub(HISTORICAL_SECTION_SEPARATOR.len() + marker.len()))
+            }
+            (None, Some(_)) => None,
+            (limit, None) => limit,
+        };
+        let (rendered_context, _) =
+            cap_rendered_historical_context(unbounded_context, context_limit);
+        if rendered_context.is_empty() {
+            // Validated configuration guarantees enough room for the complete
+            // marker. Avoid a blank section, which would otherwise introduce
+            // an uncharged separator before the route.
+            if let Some(marker) = marker {
+                sections.push(marker);
+            }
+        } else {
+            sections.push(rendered_context);
+            if let Some(marker) = marker {
+                sections.push(marker);
+            }
+        }
     }
 
     // 4. Cancelled + re-prompt framing. When a turn was cancelled to deliver
@@ -1566,6 +1601,71 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
     }
 
     sections
+}
+
+fn conversation_context_is_truncated(ctx: &ConversationContext) -> bool {
+    match ctx {
+        ConversationContext::Thread { truncated, .. }
+        | ConversationContext::Dm { truncated, .. } => *truncated,
+    }
+}
+
+/// `run_prompt_task` joins prompt sections with this exact separator.
+const HISTORICAL_SECTION_SEPARATOR: &str = "\n\n";
+const HISTORICAL_CONTEXT_TRUNCATION_PREFIX: &str =
+    "[Historical context truncated]\nOlder history is available with: `";
+const HISTORICAL_CONTEXT_TRUNCATION_SUFFIX: &str = "`";
+const THREAD_HISTORY_ROUTE_PREFIX: &str = "buzz messages thread --channel ";
+const THREAD_HISTORY_ROUTE_EVENT_SEPARATOR: &str = " --event ";
+const UUID_TEXT_LEN: usize = 36;
+const EVENT_ID_HEX_LEN: usize = 64;
+
+/// Smallest accepted history byte budget. It holds the exact ACP separator
+/// plus the complete longest retrieval route (a thread route with UUID and
+/// event ID), so truncation never needs to emit a partial recovery instruction.
+pub(crate) const MIN_HISTORICAL_CONTEXT_BYTE_LIMIT: usize = HISTORICAL_SECTION_SEPARATOR.len()
+    + HISTORICAL_CONTEXT_TRUNCATION_PREFIX.len()
+    + THREAD_HISTORY_ROUTE_PREFIX.len()
+    + UUID_TEXT_LEN
+    + THREAD_HISTORY_ROUTE_EVENT_SEPARATOR.len()
+    + EVENT_ID_HEX_LEN
+    + HISTORICAL_CONTEXT_TRUNCATION_SUFFIX.len();
+
+/// Cap the exact historical section after labels, indexes, timestamps, and
+/// punctuation are rendered. Cutting at a UTF-8 boundary keeps the prompt
+/// valid; the caller adds a retrievable-history marker when this returns true.
+fn cap_rendered_historical_context(section: String, byte_limit: Option<usize>) -> (String, bool) {
+    let Some(byte_limit) = byte_limit else {
+        return (section, false);
+    };
+    if section.len() <= byte_limit {
+        return (section, false);
+    }
+
+    let mut end = byte_limit;
+    while end > 0 && !section.is_char_boundary(end) {
+        end -= 1;
+    }
+    (section[..end].to_string(), true)
+}
+
+/// Return a supported `buzz` route for context left outside the bounded
+/// grounding window. Thread history needs its root ID; channel/DM history uses
+/// the channel message command.
+fn older_history_command(channel_id: Uuid, thread_tags: &ThreadTags) -> String {
+    match thread_tags.root_event_id.as_deref() {
+        Some(root) => format!(
+            "{THREAD_HISTORY_ROUTE_PREFIX}{channel_id}{THREAD_HISTORY_ROUTE_EVENT_SEPARATOR}{root}"
+        ),
+        None => format!("buzz messages get --channel {channel_id}"),
+    }
+}
+
+fn historical_truncation_marker(channel_id: Uuid, thread_tags: &ThreadTags) -> String {
+    format!(
+        "{HISTORICAL_CONTEXT_TRUNCATION_PREFIX}{}{HISTORICAL_CONTEXT_TRUNCATION_SUFFIX}",
+        older_history_command(channel_id, thread_tags)
+    )
 }
 
 /// Prompt-framing strings for a merged (cancel + re-prompt) turn, selected by
@@ -4760,5 +4860,163 @@ mod tests {
             after_second >= after_first,
             "second extend must not move deadline backward (monotonic)"
         );
+    }
+
+    #[test]
+    fn truncated_context_emits_a_routable_older_history_marker() {
+        let channel_id = Uuid::new_v4();
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let event = EventBuilder::new(Kind::Custom(9), "current")
+            .tags([nostr::Tag::parse(["e", root, "", "root"]).unwrap()])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![BatchEvent {
+                event,
+                prompt_tag: "test".into(),
+                received_at: Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let history = ConversationContext::Thread {
+            messages: vec![ContextMessage {
+                pubkey: "prior".into(),
+                timestamp: "now".into(),
+                content: "older context".into(),
+            }],
+            total: 2,
+            truncated: true,
+        };
+        let prompt = format_prompt(
+            &batch,
+            &FormatPromptArgs {
+                conversation_context: Some(&history),
+                ..Default::default()
+            },
+        )
+        .join("\n");
+        assert!(prompt.contains("[Historical context truncated]"));
+        assert!(prompt.contains(&format!(
+            "buzz messages thread --channel {channel_id} --event {root}"
+        )));
+    }
+
+    #[test]
+    fn rendered_history_cap_includes_headers_and_profile_labels() {
+        let channel_id = Uuid::new_v4();
+        let current = "CURRENT_EVENT_MUST_REMAIN_INTACT";
+        let event = EventBuilder::new(Kind::Custom(9), current)
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![BatchEvent {
+                event,
+                prompt_tag: "test".into(),
+                received_at: Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let pubkey = "a".repeat(64);
+        let history = ConversationContext::Dm {
+            messages: vec![ContextMessage {
+                pubkey: pubkey.clone(),
+                timestamp: "2026-08-10T00:00:00Z".into(),
+                content: "x".repeat(1024),
+            }],
+            total: 2,
+            truncated: false,
+        };
+        let profiles = HashMap::from([(
+            pubkey,
+            PromptProfile {
+                display_name: Some("L".repeat(64)),
+                ..Default::default()
+            },
+        )]);
+        let sections = format_prompt(
+            &batch,
+            &FormatPromptArgs {
+                conversation_context: Some(&history),
+                profile_lookup: Some(&profiles),
+                historical_context_byte_limit: Some(256),
+                ..Default::default()
+            },
+        );
+        let history_section = sections
+            .iter()
+            .find(|section| section.starts_with("[Conversation Context"))
+            .expect("rendered history section");
+        assert!(history_section.len() <= 256);
+        assert!(sections
+            .iter()
+            .any(|section| section.starts_with("[Historical context truncated]")));
+        let historical_grounding = sections
+            .iter()
+            .filter(|section| {
+                section.starts_with("[Conversation Context")
+                    || section.starts_with("[Historical context truncated]")
+            })
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(
+            historical_grounding.len() <= 256,
+            "context, separator, and marker must share the configured budget"
+        );
+        assert!(sections.join("\n").contains(current));
+    }
+
+    #[test]
+    fn minimum_history_budget_never_partially_renders_the_thread_retrieval_route() {
+        let channel_id = Uuid::new_v4();
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let current = "CURRENT_EVENT_MUST_REMAIN_INTACT";
+        let event = EventBuilder::new(Kind::Custom(9), current)
+            .tags([nostr::Tag::parse(["e", root, "", "root"]).unwrap()])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![BatchEvent {
+                event,
+                prompt_tag: "test".into(),
+                received_at: Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let history = ConversationContext::Thread {
+            messages: vec![ContextMessage {
+                pubkey: "prior".into(),
+                timestamp: "now".into(),
+                content: "older context".into(),
+            }],
+            total: 2,
+            truncated: true,
+        };
+        let sections = format_prompt(
+            &batch,
+            &FormatPromptArgs {
+                conversation_context: Some(&history),
+                historical_context_byte_limit: Some(MIN_HISTORICAL_CONTEXT_BYTE_LIMIT),
+                ..Default::default()
+            },
+        );
+        let marker =
+            historical_truncation_marker(channel_id, &parse_thread_tags(&batch.events[0].event));
+        assert_eq!(
+            HISTORICAL_SECTION_SEPARATOR.len() + marker.len(),
+            MIN_HISTORICAL_CONTEXT_BYTE_LIMIT
+        );
+        assert!(sections.iter().any(|section| section == &marker));
+        assert!(
+            !sections.iter().any(String::is_empty),
+            "the invariant forbids a blank section that would add an uncharged separator"
+        );
+        assert!(sections.join("\n\n").contains(current));
     }
 }

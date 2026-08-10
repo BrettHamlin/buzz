@@ -494,12 +494,7 @@ impl ChannelInfoResolver {
     }
 
     pub async fn resolve(&self, channel_id: Uuid) -> Option<PromptChannelInfo> {
-        if let Some(info) = self
-            .cache
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(&channel_id).cloned())
-        {
+        if let Some(info) = self.cached(channel_id) {
             return Some(info);
         }
 
@@ -508,6 +503,16 @@ impl ChannelInfoResolver {
             cache.insert(channel_id, info.clone());
         }
         Some(info)
+    }
+
+    /// Return already-known channel metadata without triggering a relay read.
+    /// Warm ACP turns use this cache-only path so context enrichment cannot
+    /// turn into an unbounded per-event query stream.
+    pub fn cached(&self, channel_id: Uuid) -> Option<PromptChannelInfo> {
+        self.cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&channel_id).cloned())
     }
 }
 
@@ -539,8 +544,12 @@ pub struct PromptContext {
     pub rest_client: RestClient,
     /// Shared channel metadata for startup-known and dynamically joined channels.
     pub channel_info: ChannelInfoResolver,
-    /// Max messages to include in thread/DM context. 0 = disabled.
+    /// Max historical messages to include while grounding a new or rotated
+    /// channel session. 0 = disabled.
     pub context_message_limit: u32,
+    /// Max UTF-8 bytes of historical grounding. The triggering event stays in
+    /// the event section and is never charged to this limit.
+    pub context_byte_limit: usize,
     /// Max turns per session before proactive rotation. 0 = disabled.
     pub max_turns_per_session: u32,
     /// Permission mode to apply after session creation. `Default` = skip.
@@ -1743,18 +1752,40 @@ pub async fn run_prompt_task(
         );
         vec![text]
     } else if let Some(ref b) = batch {
-        // Build prompt from batch with context enrichment.
-        // Try startup cache first; lazy-fetch via REST for dynamic channels.
-        let channel_info = ctx.channel_info.resolve(b.channel_id).await;
+        // Build prompt from batch with context enrichment. A cold turn may
+        // resolve newly joined channel metadata; a warm turn is cache-only so
+        // it cannot spend a relay query merely to re-render known context.
+        let channel_info = if is_new_session {
+            ctx.channel_info.resolve(b.channel_id).await
+        } else {
+            ctx.channel_info.cached(b.channel_id)
+        };
 
-        let conversation_context = if ctx.context_message_limit > 0 {
-            fetch_conversation_context(b, &channel_info, &ctx).await
+        // ACP sessions hold their prior prompt context. Historical grounding is
+        // therefore needed only while creating (or recreating after rotation)
+        // a channel session; replaying it on every event is both redundant and
+        // disproportionately expensive.
+        let conversation_context =
+            if should_fetch_historical_context(is_new_session, ctx.context_message_limit) {
+                let triggering_event_ids: HashSet<String> = b
+                    .events
+                    .iter()
+                    .map(|event| event.event.id.to_hex())
+                    .collect();
+                fetch_conversation_context(b, &channel_info, &ctx, &triggering_event_ids).await
+            } else {
+                None
+            };
+
+        // Profile metadata is auxiliary presentation context. Avoid a second
+        // relay query on a warm session: the ACP already has the prior turn's
+        // grounded context, and warm delivery must not re-fetch history-shaped
+        // context from the relay.
+        let profile_lookup = if is_new_session {
+            fetch_prompt_profile_lookup(b, conversation_context.as_ref(), &ctx.rest_client).await
         } else {
             None
         };
-
-        let profile_lookup =
-            fetch_prompt_profile_lookup(b, conversation_context.as_ref(), &ctx.rest_client).await;
 
         let known_names: Vec<&str> = profile_lookup
             .iter()
@@ -1778,6 +1809,7 @@ pub async fn run_prompt_task(
                 agent_core: agent_core.as_deref(),
                 channel_info: channel_info.as_ref(),
                 conversation_context: conversation_context.as_ref(),
+                historical_context_byte_limit: Some(ctx.context_byte_limit),
                 profile_lookup: profile_lookup.as_ref(),
                 has_system_prompt_support: agent.has_system_prompt_support(),
                 base_prompt: ctx.base_prompt,
@@ -2529,6 +2561,7 @@ async fn fetch_conversation_context(
     batch: &FlushBatch,
     channel_info: &Option<PromptChannelInfo>,
     ctx: &PromptContext,
+    triggering_event_ids: &HashSet<String>,
 ) -> Option<ConversationContext> {
     let limit = ctx.context_message_limit;
     let is_dm = channel_info
@@ -2542,22 +2575,37 @@ async fn fetch_conversation_context(
     let last_event = batch.events.last()?;
     let tags = crate::queue::parse_thread_tags(&last_event.event);
     if let Some(root_id) = tags.root_event_id {
-        return fetch_thread_context(
+        let context = fetch_thread_context(
             batch.channel_id,
             &root_id,
             limit,
             ctx.agent_keys.public_key(),
             &ctx.rest_client,
+            triggering_event_ids,
         )
-        .await;
+        .await?;
+        return bound_historical_context(context, limit, ctx.context_byte_limit);
     }
 
     // DM non-reply: fetch recent conversation history.
     if is_dm {
-        return fetch_dm_context(batch.channel_id, limit, &ctx.rest_client).await;
+        let context = fetch_dm_context(
+            batch.channel_id,
+            limit,
+            &ctx.rest_client,
+            triggering_event_ids,
+        )
+        .await?;
+        return bound_historical_context(context, limit, ctx.context_byte_limit);
     }
 
     None
+}
+
+/// ACP retains prior turns in a live session, so only a new or rotated session
+/// may receive bounded historical grounding.
+fn should_fetch_historical_context(is_new_session: bool, message_limit: u32) -> bool {
+    is_new_session && message_limit > 0
 }
 
 /// Normalize AND validate a pubkey for the batch profile API request.
@@ -2721,24 +2769,38 @@ async fn fetch_prompt_profile_lookup(
 /// agent's newest reply separately so the next prompt can include the agent's
 /// own prior turn even in busy threads where the recent-message window would
 /// otherwise push it out.
+///
+/// The raw query budget includes both the sentinel and every triggering event
+/// that will be filtered before rendering. Otherwise a current event could
+/// consume the sentinel and make a truncated history look complete.
+fn historical_query_limit(message_limit: u32, excluded_event_count: usize) -> usize {
+    let excluded_event_count = u32::try_from(excluded_event_count).unwrap_or(u32::MAX);
+    message_limit
+        .saturating_add(1)
+        .saturating_add(excluded_event_count) as usize
+}
+
 async fn fetch_thread_context(
     channel_id: Uuid,
     root_event_id: &str,
     limit: u32,
     agent_pubkey: nostr::PublicKey,
     rest: &RestClient,
+    excluded_event_ids: &HashSet<String>,
 ) -> Option<ConversationContext> {
-    fetch_thread_context_with(
+    fetch_thread_context_with_excluding(
         channel_id,
         root_event_id,
         limit,
         agent_pubkey,
         |filters| async move { rest.query(&filters).await },
         |filters| async move { rest.count(&filters).await },
+        excluded_event_ids,
     )
     .await
 }
 
+#[cfg(test)]
 async fn fetch_thread_context_with<Query, QueryFut, Count, CountFut>(
     channel_id: Uuid,
     root_event_id: &str,
@@ -2746,6 +2808,33 @@ async fn fetch_thread_context_with<Query, QueryFut, Count, CountFut>(
     agent_pubkey: nostr::PublicKey,
     query: Query,
     count: Count,
+) -> Option<ConversationContext>
+where
+    Query: Fn(Vec<nostr::Filter>) -> QueryFut,
+    QueryFut: std::future::Future<Output = Result<serde_json::Value, crate::relay::RelayError>>,
+    Count: Fn(Vec<nostr::Filter>) -> CountFut,
+    CountFut: std::future::Future<Output = Result<serde_json::Value, crate::relay::RelayError>>,
+{
+    fetch_thread_context_with_excluding(
+        channel_id,
+        root_event_id,
+        limit,
+        agent_pubkey,
+        query,
+        count,
+        &HashSet::new(),
+    )
+    .await
+}
+
+async fn fetch_thread_context_with_excluding<Query, QueryFut, Count, CountFut>(
+    channel_id: Uuid,
+    root_event_id: &str,
+    limit: u32,
+    agent_pubkey: nostr::PublicKey,
+    query: Query,
+    count: Count,
+    excluded_event_ids: &HashSet<String>,
 ) -> Option<ConversationContext>
 where
     Query: Fn(Vec<nostr::Filter>) -> QueryFut,
@@ -2781,7 +2870,7 @@ where
         ])
         .custom_tags(e_tag, [root_event_id])
         .custom_tags(h_tag, [ch_str.as_str()])
-        .limit(limit.saturating_add(1) as usize);
+        .limit(historical_query_limit(limit, excluded_event_ids.len()));
     let agent_reply_filter = replies_filter.clone().author(agent_pubkey).limit(1);
 
     let context = fetch_with_retry(|| async {
@@ -2795,9 +2884,13 @@ where
         )
         .await
         {
-            Ok(Ok(json)) => {
-                parse_nostr_thread_response_with_meta(json, root_event_id, limit, &agent_pubkey)
-            }
+            Ok(Ok(json)) => parse_nostr_thread_response_with_meta_excluding(
+                json,
+                root_event_id,
+                limit,
+                &agent_pubkey,
+                excluded_event_ids,
+            ),
             Ok(Err(e)) => {
                 tracing::warn!(
                     channel_id = %channel_id,
@@ -2892,6 +2985,7 @@ async fn fetch_dm_context(
     channel_id: Uuid,
     limit: u32,
     rest: &RestClient,
+    excluded_event_ids: &HashSet<String>,
 ) -> Option<ConversationContext> {
     use nostr::{Alphabet, SingleLetterTag};
 
@@ -2903,7 +2997,7 @@ async fn fetch_dm_context(
             nostr::Kind::Custom(buzz_core::kind::KIND_STREAM_MESSAGE_V2 as u16),
         ])
         .custom_tags(h_tag, [ch_str.as_str()])
-        .limit(limit as usize);
+        .limit(historical_query_limit(limit, excluded_event_ids.len()));
 
     fetch_with_retry(|| async {
         match timeout(
@@ -2912,7 +3006,7 @@ async fn fetch_dm_context(
         )
         .await
         {
-            Ok(Ok(json)) => parse_nostr_dm_response(json, limit),
+            Ok(Ok(json)) => parse_nostr_dm_response_excluding(json, limit, excluded_event_ids),
             Ok(Err(e)) => {
                 tracing::warn!(
                     channel_id = %channel_id,
@@ -3058,11 +3152,30 @@ struct ParsedThreadContext {
     root_present: bool,
 }
 
+#[cfg(test)]
 fn parse_nostr_thread_response_with_meta(
     json: serde_json::Value,
     root_event_id: &str,
     limit: u32,
     agent_pubkey: &nostr::PublicKey,
+) -> Option<ParsedThreadContext> {
+    parse_nostr_thread_response_with_meta_excluding(
+        json,
+        root_event_id,
+        limit,
+        agent_pubkey,
+        &HashSet::new(),
+    )
+}
+
+/// Parse thread history while excluding events that are already represented by
+/// the triggering-event section of the current prompt.
+fn parse_nostr_thread_response_with_meta_excluding(
+    json: serde_json::Value,
+    root_event_id: &str,
+    limit: u32,
+    agent_pubkey: &nostr::PublicKey,
+    excluded_event_ids: &HashSet<String>,
 ) -> Option<ParsedThreadContext> {
     let events = json.as_array()?;
     let agent_pubkey_hex = agent_pubkey.to_hex();
@@ -3072,6 +3185,9 @@ fn parse_nostr_thread_response_with_meta(
 
     for ev in events {
         let ev_id = ev.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if excluded_event_ids.contains(ev_id) {
+            continue;
+        }
         if let Some(msg) = json_to_context_message(ev) {
             if ev_id == root_event_id {
                 root_msg = Some(msg);
@@ -3144,15 +3260,22 @@ fn parse_nostr_thread_response_with_meta(
     })
 }
 
-/// Parse a Nostr query response (array of events) into DM context.
-///
-/// Events arrive in relay order (newest first); reversed to chronological.
-fn parse_nostr_dm_response(json: serde_json::Value, limit: u32) -> Option<ConversationContext> {
+/// Parse DM history while excluding current prompt event IDs. Those events are
+/// rendered once, intact, by the event section after historical grounding.
+fn parse_nostr_dm_response_excluding(
+    json: serde_json::Value,
+    limit: u32,
+    excluded_event_ids: &HashSet<String>,
+) -> Option<ConversationContext> {
     let events = json.as_array()?;
 
     let mut messages: Vec<(u64, ContextMessage)> = events
         .iter()
         .filter_map(|ev| {
+            let event_id = ev.get("id").and_then(|id| id.as_str()).unwrap_or("");
+            if excluded_event_ids.contains(event_id) {
+                return None;
+            }
             let ts = ev.get("created_at").and_then(|v| v.as_u64()).unwrap_or(0);
             json_to_context_message(ev).map(|msg| (ts, msg))
         })
@@ -3162,7 +3285,10 @@ fn parse_nostr_dm_response(json: serde_json::Value, limit: u32) -> Option<Conver
     messages.sort_by_key(|(ts, _)| *ts);
 
     let messages: Vec<ContextMessage> = messages.into_iter().map(|(_, msg)| msg).collect();
-    let truncated = messages.len() >= limit as usize;
+    // The query retains one non-excluded sentinel, so only an actual extra
+    // historical event marks the page truncated. A triggering event filtered
+    // from the raw page can never consume that evidence.
+    let truncated = messages.len() > limit as usize;
     let total = if truncated {
         messages.len() + 1
     } else {
@@ -3178,6 +3304,102 @@ fn parse_nostr_dm_response(json: serde_json::Value, limit: u32) -> Option<Conver
         total,
         truncated,
     })
+}
+
+/// Bound historical grounding without charging the current event to the
+/// budget. Thread roots are retained when possible, while the remaining window
+/// favors recent messages. A byte-boundary may shorten one historical message;
+/// the formatter marks that condition and supplies a CLI route for retrieval.
+fn bound_historical_context(
+    mut context: ConversationContext,
+    message_limit: u32,
+    byte_limit: usize,
+) -> Option<ConversationContext> {
+    if message_limit == 0 || byte_limit == 0 {
+        return None;
+    }
+
+    let (is_thread, messages, total, truncated) = match &mut context {
+        ConversationContext::Thread {
+            messages,
+            total,
+            truncated,
+        } => (true, messages, total, truncated),
+        ConversationContext::Dm {
+            messages,
+            total,
+            truncated,
+        } => (false, messages, total, truncated),
+    };
+    let original_len = messages.len();
+    let max_messages = message_limit as usize;
+
+    if messages.len() > max_messages {
+        if is_thread {
+            let root = messages.remove(0);
+            if max_messages == 1 {
+                messages.clear();
+            } else {
+                let keep_from = messages.len().saturating_sub(max_messages - 1);
+                messages.drain(..keep_from);
+            }
+            messages.insert(0, root);
+        } else {
+            let keep_from = messages.len().saturating_sub(max_messages);
+            messages.drain(..keep_from);
+        }
+        *truncated = true;
+    }
+
+    while historical_context_bytes(messages) > byte_limit && messages.len() > 1 {
+        // Preserve a thread's root and remove the oldest non-root message.
+        // A DM has no root, so remove its oldest message.
+        messages.remove(usize::from(is_thread));
+        *truncated = true;
+    }
+
+    let single_message_exceeds_budget = historical_context_bytes(messages) > byte_limit;
+    if let Some(message) = messages.first_mut() {
+        if single_message_exceeds_budget {
+            let metadata_bytes = message.pubkey.len() + message.timestamp.len();
+            let available_content = byte_limit.saturating_sub(metadata_bytes);
+            let shortened = truncate_utf8(&message.content, available_content);
+            if shortened != message.content {
+                message.content = shortened;
+                *truncated = true;
+            }
+        }
+    }
+
+    if messages.is_empty() {
+        return None;
+    }
+    if *truncated {
+        *total = (*total).max(original_len);
+    }
+    Some(context)
+}
+
+/// Count the UTF-8 bytes of the historical fields that reach the prompt. The
+/// current event is deliberately absent from this calculation.
+fn historical_context_bytes(messages: &[ContextMessage]) -> usize {
+    messages
+        .iter()
+        .map(|message| message.pubkey.len() + message.timestamp.len() + message.content.len())
+        .sum()
+}
+
+/// Truncate at a valid UTF-8 boundary. No marker is embedded in message text:
+/// `format_prompt` emits one explicit, routable historical-truncation marker.
+fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
 }
 
 /// Return the batch for requeue only in Queue mode; drop it in Drop mode.
@@ -4318,6 +4540,216 @@ mod tests {
         assert!(body.contains("FIXTURE_WARM_EVENT_MARKER"));
         assert!(!body.contains("FIXTURE_RECOVERY_MARKER"));
         assert!(!body.contains("[Session Recovery]"));
+    }
+
+    /// The #124 boundary fixture uses a local HTTP responder and scripted ACP
+    /// peer: a cold DM turn gets bounded relay grounding exactly once, then a
+    /// warm turn reuses its ACP session without issuing another `/query`.
+    #[tokio::test]
+    async fn two_turn_history_grounding_is_cold_only_and_keeps_current_event_intact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let capture_path =
+            std::env::temp_dir().join(format!("buzz-acp-history-replay-{}.ndjson", Uuid::new_v4()));
+        let capture = capture_path.to_string_lossy();
+        let script = format!(
+            r#"
+                read -r init
+                printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":2,"agentCapabilities":{{}}}}}}'
+                read -r new
+                printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"fixture-session"}}}}'
+                read -r cold
+                printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}'
+                read -r warm
+                printf '%s\n%s\n%s\n%s\n' "$init" "$new" "$cold" "$warm" > '{capture}'
+                printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+                sleep 1
+            "#,
+        );
+        let mut acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
+            .await
+            .expect("spawn scripted ACP fixture");
+        acp.initialize().await.expect("fixture initialize");
+
+        let channel_id = Uuid::new_v4();
+        let fixture_keys = Keys::generate();
+        let cold_event = EventBuilder::new(Kind::Custom(9), "CURRENT_COLD_EVENT_MARKER")
+            .sign_with_keys(&fixture_keys)
+            .expect("sign cold event");
+        let warm_event = EventBuilder::new(Kind::Custom(9), "CURRENT_WARM_EVENT_MARKER")
+            .sign_with_keys(&fixture_keys)
+            .expect("sign warm event");
+
+        // The responder returns a current-event echo, a historical event, and
+        // a kind:0-shaped event. The parser must filter the echo before prompt
+        // formatting, while the profile response lets the cold lookup settle in
+        // one request. This listens only on loopback and is not a live relay.
+        let history_response = json!([
+            {
+                "id": cold_event.id.to_hex(),
+                "pubkey": cold_event.pubkey.to_hex(),
+                "content": "CURRENT_COLD_EVENT_MARKER",
+                "created_at": 3
+            },
+            {
+                "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "pubkey": cold_event.pubkey.to_hex(),
+                "content": "PAST_CONTEXT_MARKER",
+                "created_at": 2
+            },
+            {
+                "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "pubkey": cold_event.pubkey.to_hex(),
+                "content": "{\"name\":\"fixture\"}",
+                "created_at": 1
+            }
+        ]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback history fixture");
+        let base_url = format!("http://{}", listener.local_addr().expect("fixture address"));
+        let query_count = Arc::new(AtomicUsize::new(0));
+        let server_query_count = query_count.clone();
+        let response_body = history_response.to_string();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                if request[..read].starts_with(b"POST /query ") {
+                    server_query_count.fetch_add(1, Ordering::SeqCst);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let rest_client = RestClient {
+            http: reqwest::Client::new(),
+            base_url,
+            keys: Keys::generate(),
+            auth_tag_json: None,
+        };
+        let mut context = make_prompt_context_no_owner();
+        context.rest_client = rest_client.clone();
+        context.channel_info = ChannelInfoResolver::new(
+            std::collections::HashMap::from([(
+                channel_id,
+                ChannelInfo {
+                    name: "fixture-dm".into(),
+                    channel_type: "dm".into(),
+                },
+            )]),
+            rest_client,
+        );
+        context.context_message_limit = 4;
+        context.context_byte_limit = 32_768;
+        let context = Arc::new(context);
+
+        let agent = OwnedAgent {
+            index: 0,
+            acp,
+            state: SessionState::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            agent_name: "fixture-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 2,
+        };
+        let cold_batch = FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event: cold_event,
+                prompt_tag: "fixture".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let (cold_tx, mut cold_rx) = mpsc::unbounded_channel();
+        run_prompt_task(
+            agent,
+            Some(cold_batch),
+            None,
+            context.clone(),
+            cold_tx,
+            None,
+            "cold-fixture-turn".into(),
+        )
+        .await;
+        let cold_result = cold_rx.recv().await.expect("cold prompt result");
+        assert!(matches!(
+            cold_result.outcome,
+            PromptOutcome::Ok(StopReason::EndTurn)
+        ));
+        let cold_queries = query_count.load(Ordering::SeqCst);
+        assert!(cold_queries > 0, "cold turn must query bounded grounding");
+
+        let warm_batch = FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event: warm_event,
+                prompt_tag: "fixture".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let (warm_tx, mut warm_rx) = mpsc::unbounded_channel();
+        run_prompt_task(
+            cold_result.agent,
+            Some(warm_batch),
+            None,
+            context,
+            warm_tx,
+            None,
+            "warm-fixture-turn".into(),
+        )
+        .await;
+        let mut warm_result = warm_rx.recv().await.expect("warm prompt result");
+        assert!(matches!(
+            warm_result.outcome,
+            PromptOutcome::Ok(StopReason::EndTurn)
+        ));
+        assert_eq!(
+            query_count.load(Ordering::SeqCst),
+            cold_queries,
+            "warm session must make zero relay queries"
+        );
+        warm_result.agent.acp.shutdown().await;
+        server.abort();
+
+        let captured = std::fs::read_to_string(&capture_path).expect("read fixture capture");
+        std::fs::remove_file(&capture_path).expect("remove fixture capture");
+        let prompts: Vec<String> = captured
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|request| request["method"] == "session/prompt")
+            .map(|request| {
+                request["params"]["prompt"]
+                    .as_array()
+                    .expect("prompt blocks")
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        assert_eq!(prompts.len(), 2, "the fixture sends one prompt per turn");
+        assert!(prompts[0].contains("PAST_CONTEXT_MARKER"));
+        assert_eq!(
+            prompts[0].matches("CURRENT_COLD_EVENT_MARKER").count(),
+            1,
+            "the current event must be rendered only in its event section"
+        );
+        assert!(prompts[1].contains("CURRENT_WARM_EVENT_MARKER"));
+        assert!(!prompts[1].contains("PAST_CONTEXT_MARKER"));
+        assert!(!prompts[1].contains("[Conversation Context]"));
     }
 
     // Pin the session/new systemPrompt framing: each present prompt carries its
@@ -6628,6 +7060,7 @@ mod tests {
                 },
             ),
             context_message_limit: 0,
+            context_byte_limit: 32_768,
             max_turns_per_session: 0,
             permission_mode: PermissionMode::Default,
             agent_keys: agent_keys.clone(),
@@ -6636,6 +7069,153 @@ mod tests {
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
         }
+    }
+
+    #[test]
+    fn historical_grounding_is_only_fetched_for_new_or_rotated_sessions() {
+        assert!(should_fetch_historical_context(true, 4));
+        assert!(!should_fetch_historical_context(false, 4));
+        assert!(!should_fetch_historical_context(true, 0));
+    }
+
+    #[test]
+    fn bounded_history_excludes_current_event_and_honors_message_and_byte_limits() {
+        let current_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let prior_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let parsed = parse_nostr_dm_response_excluding(
+            json!([
+                {"id": current_id, "pubkey": "current", "content": "CURRENT_EVENT", "created_at": 3},
+                {"id": prior_id, "pubkey": "prior", "content": "x".repeat(256), "created_at": 2},
+                {"id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "pubkey": "older", "content": "older", "created_at": 1}
+            ]),
+            10,
+            &HashSet::from([current_id.to_string()]),
+        )
+        .expect("history after current-event removal");
+        let bounded = bound_historical_context(parsed, 1, 48).expect("bounded history");
+        let messages = match &bounded {
+            ConversationContext::Dm {
+                messages,
+                truncated,
+                ..
+            } => {
+                assert!(*truncated);
+                messages
+            }
+            ConversationContext::Thread { .. } => panic!("expected DM history"),
+        };
+        assert_eq!(messages.len(), 1);
+        assert!(historical_context_bytes(messages) <= 48);
+        assert!(messages
+            .iter()
+            .all(|message| !message.content.contains("CURRENT_EVENT")));
+    }
+
+    #[test]
+    fn dm_exclusion_keeps_a_sentinel_and_renders_the_older_history_route() {
+        let channel_id = Uuid::new_v4();
+        let event = EventBuilder::new(Kind::Custom(9), "CURRENT_DM_EVENT")
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let current_id = event.id.to_hex();
+        assert_eq!(historical_query_limit(1, 1), 3);
+        let raw_context = parse_nostr_dm_response_excluding(
+            json!([
+                {"id": current_id, "pubkey": "current", "content": "CURRENT_DM_EVENT", "created_at": 3},
+                {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "pubkey": "prior", "content": "DM_NEWEST_HISTORY", "created_at": 2},
+                {"id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "pubkey": "older", "content": "DM_OLDER_HISTORY", "created_at": 1}
+            ]),
+            1,
+            &HashSet::from([current_id]),
+        )
+        .expect("DM history after current-event removal");
+        let context = bound_historical_context(raw_context, 1, 32_768)
+            .expect("bounded DM history with sentinel");
+        assert!(matches!(
+            &context,
+            ConversationContext::Dm {
+                truncated: true,
+                ..
+            }
+        ));
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event,
+                prompt_tag: "fixture".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let prompt = crate::queue::format_prompt(
+            &batch,
+            &crate::queue::FormatPromptArgs {
+                conversation_context: Some(&context),
+                ..Default::default()
+            },
+        )
+        .join("\n");
+        assert!(prompt.contains("DM_NEWEST_HISTORY"));
+        assert_eq!(prompt.matches("CURRENT_DM_EVENT").count(), 1);
+        assert!(prompt.contains(&format!("buzz messages get --channel {channel_id}")));
+    }
+
+    #[test]
+    fn thread_exclusion_keeps_a_sentinel_and_renders_the_thread_route() {
+        let channel_id = Uuid::new_v4();
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let event = EventBuilder::new(Kind::Custom(9), "CURRENT_THREAD_EVENT")
+            .tags([Tag::parse(["e", root, "", "root"]).unwrap()])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let current_id = event.id.to_hex();
+        assert_eq!(historical_query_limit(1, 1), 3);
+        let parsed = parse_nostr_thread_response_with_meta_excluding(
+            json!([
+                {"id": root, "pubkey": "root", "content": "THREAD_ROOT", "created_at": 0},
+                {"id": current_id, "pubkey": "current", "content": "CURRENT_THREAD_EVENT", "created_at": 3},
+                {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "pubkey": "prior", "content": "THREAD_NEWEST_HISTORY", "created_at": 2},
+                {"id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "pubkey": "older", "content": "THREAD_OLDER_HISTORY", "created_at": 1}
+            ]),
+            root,
+            1,
+            &Keys::generate().public_key(),
+            &HashSet::from([current_id]),
+        )
+        .expect("thread history after current-event removal");
+        let context = bound_historical_context(parsed.context, 2, 32_768)
+            .expect("bounded thread history with sentinel");
+        assert!(matches!(
+            &context,
+            ConversationContext::Thread {
+                truncated: true,
+                ..
+            }
+        ));
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event,
+                prompt_tag: "fixture".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+        let prompt = crate::queue::format_prompt(
+            &batch,
+            &crate::queue::FormatPromptArgs {
+                conversation_context: Some(&context),
+                ..Default::default()
+            },
+        )
+        .join("\n");
+        assert!(prompt.contains("THREAD_NEWEST_HISTORY"));
+        assert_eq!(prompt.matches("CURRENT_THREAD_EVENT").count(), 1);
+        assert!(prompt.contains(&format!(
+            "buzz messages thread --channel {channel_id} --event {root}"
+        )));
     }
 
     // ── render_canvas_section ────────────────────────────────────────────────
