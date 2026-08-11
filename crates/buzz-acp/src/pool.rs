@@ -1777,15 +1777,11 @@ pub async fn run_prompt_task(
                 None
             };
 
-        // Profile metadata is auxiliary presentation context. Avoid a second
-        // relay query on a warm session: the ACP already has the prior turn's
-        // grounded context, and warm delivery must not re-fetch history-shaped
-        // context from the relay.
-        let profile_lookup = if is_new_session {
-            fetch_prompt_profile_lookup(b, conversation_context.as_ref(), &ctx.rest_client).await
-        } else {
-            None
-        };
+        // Profile metadata drives per-turn behavior, including multi-word
+        // slash-command mentions and human-aware reply anchoring. Unlike
+        // historical grounding, it must remain available on warm sessions.
+        let profile_lookup =
+            fetch_prompt_profile_lookup(b, conversation_context.as_ref(), &ctx.rest_client).await;
 
         let known_names: Vec<&str> = profile_lookup
             .iter()
@@ -4543,8 +4539,9 @@ mod tests {
     }
 
     /// The #124 boundary fixture uses a local HTTP responder and scripted ACP
-    /// peer: a cold DM turn gets bounded relay grounding exactly once, then a
-    /// warm turn reuses its ACP session without issuing another `/query`.
+    /// peer: a cold thread turn gets bounded relay grounding exactly once,
+    /// while a warm turn reuses its ACP session and refreshes its profile
+    /// lookup for slash-command and reply-anchor behavior.
     #[tokio::test]
     async fn two_turn_history_grounding_is_cold_only_and_keeps_current_event_intact() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4574,10 +4571,19 @@ mod tests {
 
         let channel_id = Uuid::new_v4();
         let fixture_keys = Keys::generate();
-        let cold_event = EventBuilder::new(Kind::Custom(9), "CURRENT_COLD_EVENT_MARKER")
+        let other_agent_keys = Keys::generate();
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let thread_tags = [
+            Tag::parse(["e", root, "", "root"]).expect("valid root tag"),
+            Tag::parse(["p", &other_agent_keys.public_key().to_hex()])
+                .expect("valid agent mention tag"),
+        ];
+        let cold_event = EventBuilder::new(Kind::Custom(9), "@Coder Terra /goal ship it")
+            .tags(thread_tags.clone())
             .sign_with_keys(&fixture_keys)
             .expect("sign cold event");
-        let warm_event = EventBuilder::new(Kind::Custom(9), "CURRENT_WARM_EVENT_MARKER")
+        let warm_event = EventBuilder::new(Kind::Custom(9), "@Coder Terra /goal ship it")
+            .tags(thread_tags)
             .sign_with_keys(&fixture_keys)
             .expect("sign warm event");
 
@@ -4587,9 +4593,15 @@ mod tests {
         // one request. This listens only on loopback and is not a live relay.
         let history_response = json!([
             {
+                "id": root,
+                "pubkey": cold_event.pubkey.to_hex(),
+                "content": "THREAD_ROOT_MARKER",
+                "created_at": 1
+            },
+            {
                 "id": cold_event.id.to_hex(),
                 "pubkey": cold_event.pubkey.to_hex(),
-                "content": "CURRENT_COLD_EVENT_MARKER",
+                "content": "@Coder Terra /goal ship it",
                 "created_at": 3
             },
             {
@@ -4601,8 +4613,16 @@ mod tests {
             {
                 "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                 "pubkey": cold_event.pubkey.to_hex(),
-                "content": "{\"name\":\"fixture\"}",
-                "created_at": 1
+                "content": "{\"name\":\"Coder Terra\"}",
+                "created_at": 1,
+                "tags": [["auth", "owner_pk", "conditions", "sig"]]
+            },
+            {
+                "id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "pubkey": other_agent_keys.public_key().to_hex(),
+                "content": "{\"name\":\"Builder Nova\"}",
+                "created_at": 1,
+                "tags": [["auth", "owner_pk", "conditions", "sig"]]
             }
         ]);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4640,8 +4660,8 @@ mod tests {
             std::collections::HashMap::from([(
                 channel_id,
                 ChannelInfo {
-                    name: "fixture-dm".into(),
-                    channel_type: "dm".into(),
+                    name: "fixture-thread".into(),
+                    channel_type: "stream".into(),
                 },
             )]),
             rest_client,
@@ -4716,17 +4736,16 @@ mod tests {
             warm_result.outcome,
             PromptOutcome::Ok(StopReason::EndTurn)
         ));
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            cold_queries,
-            "warm session must make zero relay queries"
+        assert!(
+            query_count.load(Ordering::SeqCst) > cold_queries,
+            "warm session must refresh profile metadata without replaying history"
         );
         warm_result.agent.acp.shutdown().await;
         server.abort();
 
         let captured = std::fs::read_to_string(&capture_path).expect("read fixture capture");
         std::fs::remove_file(&capture_path).expect("remove fixture capture");
-        let prompts: Vec<String> = captured
+        let prompts: Vec<Vec<String>> = captured
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|request| request["method"] == "session/prompt")
@@ -4736,20 +4755,38 @@ mod tests {
                     .expect("prompt blocks")
                     .iter()
                     .filter_map(|block| block["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                    .map(str::to_owned)
+                    .collect()
             })
             .collect();
         assert_eq!(prompts.len(), 2, "the fixture sends one prompt per turn");
-        assert!(prompts[0].contains("PAST_CONTEXT_MARKER"));
         assert_eq!(
-            prompts[0].matches("CURRENT_COLD_EVENT_MARKER").count(),
+            prompts[0].first().map(String::as_str),
+            Some("/goal ship it"),
+            "cold turn must pass through a multi-word display-name slash command"
+        );
+        assert_eq!(
+            prompts[1].first().map(String::as_str),
+            Some("/goal ship it"),
+            "warm turn must pass through the same multi-word display-name slash command"
+        );
+        let cold_prompt = prompts[0].join("\n");
+        let warm_prompt = prompts[1].join("\n");
+        assert!(cold_prompt.contains("PAST_CONTEXT_MARKER"));
+        assert_eq!(
+            cold_prompt.matches("@Coder Terra /goal ship it").count(),
             1,
             "the current event must be rendered only in its event section"
         );
-        assert!(prompts[1].contains("CURRENT_WARM_EVENT_MARKER"));
-        assert!(!prompts[1].contains("PAST_CONTEXT_MARKER"));
-        assert!(!prompts[1].contains("[Conversation Context]"));
+        assert!(warm_prompt.contains("@Coder Terra /goal ship it"));
+        assert!(!warm_prompt.contains("PAST_CONTEXT_MARKER"));
+        assert!(!warm_prompt.contains("[Thread Context]"));
+        for prompt in [&cold_prompt, &warm_prompt] {
+            assert!(
+                !prompt.contains("IMPORTANT: For ordinary replies"),
+                "agent-to-agent turns must remain unanchored on cold and warm sessions"
+            );
+        }
     }
 
     // Pin the session/new systemPrompt framing: each present prompt carries its

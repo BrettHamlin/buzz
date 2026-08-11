@@ -878,7 +878,7 @@ impl Config {
 
         if args.context_byte_limit < crate::queue::MIN_HISTORICAL_CONTEXT_BYTE_LIMIT {
             return Err(ConfigError::ConfigFile(format!(
-                "context byte limit must be at least {} bytes to retain a complete historical-context recovery route",
+                "context byte limit must be at least {} bytes to retain a complete historical-context recovery marker",
                 crate::queue::MIN_HISTORICAL_CONTEXT_BYTE_LIMIT
             )));
         }
