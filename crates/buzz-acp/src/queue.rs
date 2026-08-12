@@ -1505,13 +1505,10 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
         let marker =
             needs_marker.then(|| historical_truncation_marker(batch.channel_id, &thread_tags));
         let context_limit = match (args.historical_context_byte_limit, marker.as_ref()) {
-            // The ACP prompt joins sections with two newlines. Reserve both
-            // that separator and the full retrievable-history marker before
-            // capping the rendered context, so the combined historical
-            // grounding stays inside its configured byte budget.
-            (Some(limit), Some(marker)) => {
-                Some(limit.saturating_sub(HISTORICAL_SECTION_SEPARATOR.len() + marker.len()))
-            }
+            // Historical context and its recovery marker are separate ACP
+            // content blocks. They still share this byte budget, but there is
+            // no serialized section separator to reserve.
+            (Some(limit), Some(marker)) => Some(limit.saturating_sub(marker.len())),
             (None, Some(_)) => None,
             (limit, None) => limit,
         };
@@ -1519,8 +1516,8 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
             cap_rendered_historical_context(unbounded_context, context_limit);
         if rendered_context.is_empty() {
             // Validated configuration guarantees enough room for the complete
-            // marker. Avoid a blank section, which would otherwise introduce
-            // an uncharged separator before the route.
+            // marker. Avoid a useless empty historical-context block before
+            // the recovery marker.
             if let Some(marker) = marker {
                 sections.push(marker);
             }
@@ -1610,8 +1607,6 @@ fn conversation_context_is_truncated(ctx: &ConversationContext) -> bool {
     }
 }
 
-/// `run_prompt_task` joins prompt sections with this exact separator.
-const HISTORICAL_SECTION_SEPARATOR: &str = "\n\n";
 const HISTORICAL_CONTEXT_TRUNCATION_PREFIX: &str =
     "[Historical context truncated]\nOlder history is available with: `";
 const HISTORICAL_CONTEXT_TRUNCATION_SUFFIX: &str = "`";
@@ -1620,11 +1615,11 @@ const THREAD_HISTORY_ROUTE_EVENT_SEPARATOR: &str = " --event ";
 const UUID_TEXT_LEN: usize = 36;
 const EVENT_ID_HEX_LEN: usize = 64;
 
-/// Smallest accepted history byte budget. It holds the exact ACP separator
-/// plus the complete longest retrieval route (a thread route with UUID and
-/// event ID), so truncation never needs to emit a partial recovery instruction.
-pub(crate) const MIN_HISTORICAL_CONTEXT_BYTE_LIMIT: usize = HISTORICAL_SECTION_SEPARATOR.len()
-    + HISTORICAL_CONTEXT_TRUNCATION_PREFIX.len()
+/// Smallest accepted history byte budget. It holds one complete retrieval
+/// marker content block (the longest is a thread route with UUID and event ID),
+/// so truncation never needs to emit a partial recovery instruction.
+pub(crate) const MIN_HISTORICAL_CONTEXT_BYTE_LIMIT: usize = HISTORICAL_CONTEXT_TRUNCATION_PREFIX
+    .len()
     + THREAD_HISTORY_ROUTE_PREFIX.len()
     + UUID_TEXT_LEN
     + THREAD_HISTORY_ROUTE_EVENT_SEPARATOR.len()
@@ -3404,6 +3399,23 @@ mod tests {
     }
 
     #[test]
+    fn test_agent_to_agent_threading_matches_on_cold_and_warm_turns() {
+        let tags = thread_tags(Some(ROOT_ID), &[AGENT_B_PK]);
+        let cold_lookup = id_lookup();
+        let warm_lookup = id_lookup();
+
+        let cold_is_human_facing = turn_is_human_facing(AGENT_A_PK, &tags, Some(&cold_lookup));
+        let warm_is_human_facing = turn_is_human_facing(AGENT_A_PK, &tags, Some(&warm_lookup));
+        assert!(!cold_is_human_facing);
+        assert_eq!(warm_is_human_facing, cold_is_human_facing);
+
+        let cold_anchor = resolve_reply_anchor(AGENT_A_PK, &tags, TRIGGER_ID, Some(&cold_lookup));
+        let warm_anchor = resolve_reply_anchor(AGENT_A_PK, &tags, TRIGGER_ID, Some(&warm_lookup));
+        assert_eq!(cold_anchor, None);
+        assert_eq!(warm_anchor, cold_anchor);
+    }
+
+    #[test]
     fn test_anchor_agent_to_agent_top_level_is_none() {
         let tags = thread_tags(None, &[AGENT_B_PK]);
         let anchor = resolve_reply_anchor(AGENT_A_PK, &tags, TRIGGER_ID, Some(&id_lookup()));
@@ -4316,6 +4328,18 @@ mod tests {
     }
 
     #[test]
+    fn test_multi_word_slash_command_matches_on_cold_and_warm_turns() {
+        let cold_known_names = ["Coder Terra"];
+        let warm_known_names = ["Coder Terra"];
+        let content = "@Coder Terra /goal ship it";
+
+        let cold = extract_slash_command(content, &cold_known_names);
+        let warm = extract_slash_command(content, &warm_known_names);
+        assert_eq!(cold.as_deref(), Some("/goal ship it"));
+        assert_eq!(warm, cold);
+    }
+
+    #[test]
     fn test_extract_slash_command_rejects_non_commands() {
         // Slash not the first token after mentions.
         assert_eq!(extract_slash_command("@Eva see /tmp/foo", &[]), None);
@@ -4960,12 +4984,11 @@ mod tests {
                 section.starts_with("[Conversation Context")
                     || section.starts_with("[Historical context truncated]")
             })
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .map(String::len)
+            .sum::<usize>();
         assert!(
-            historical_grounding.len() <= 256,
-            "context, separator, and marker must share the configured budget"
+            historical_grounding <= 256,
+            "separate historical ACP content blocks must share the configured budget"
         );
         assert!(sections.join("\n").contains(current));
     }
@@ -5008,15 +5031,12 @@ mod tests {
         );
         let marker =
             historical_truncation_marker(channel_id, &parse_thread_tags(&batch.events[0].event));
-        assert_eq!(
-            HISTORICAL_SECTION_SEPARATOR.len() + marker.len(),
-            MIN_HISTORICAL_CONTEXT_BYTE_LIMIT
-        );
+        assert_eq!(marker.len(), MIN_HISTORICAL_CONTEXT_BYTE_LIMIT);
         assert!(sections.iter().any(|section| section == &marker));
         assert!(
             !sections.iter().any(String::is_empty),
-            "the invariant forbids a blank section that would add an uncharged separator"
+            "the invariant forbids a useless empty historical-context block"
         );
-        assert!(sections.join("\n\n").contains(current));
+        assert!(sections.iter().any(|section| section.contains(current)));
     }
 }
